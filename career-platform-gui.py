@@ -22,7 +22,9 @@
                 全文、逐项条目、ASVS、移动域不在本版里
   AI 调用       已跑通：攻击循环 PTES 2-6 步 + 30 工具库（演练模式，
                 不运行工具、不发包；黄灯逐项批准，红灯拒绝，
-                结果须回填证据位置）
+                结果须回填证据位置）；本地 AI 真调起来了
+                （ai_calling.py：Ollama 模型 local，诊断 / 知识库
+                先行选方法 / 写报告草稿，工具只提议不执行）
   底账          已跑通：读 platform-audit.py 的底账，验链、按序号查全程
 
 样式：WiFi 深蓝统一（辅导员给的，2026-11-20 定版）：
@@ -35,7 +37,8 @@ p0_defense_whitelist.py、p0_report.py）、防守循环模块
 （defense_loop.py）、攻击循环模块（attack_loop.py、
 tool_library.py）、WiFi 薄接入模块（wifi_integration.py、viz_embed.py）和三个
 方法论知识库模块
-（ptes_kb.py、attack_kb.py、owasp_kb.py）同一个目录里（/media/data/aitools），再跑：
+（ptes_kb.py、attack_kb.py、owasp_kb.py）、AI 调用模块
+（ai_calling.py）同一个目录里（/media/data/aitools），再跑：
   python3 career-platform-gui.py
 在 Ubuntu 上用 /usr/bin/python3 跑，Kali 上用 python3 跑。
 依赖：Python 3 标准库 tkinter；P0 模块缺失时对应页签显示缺文件，
@@ -94,6 +97,7 @@ ATTACK_MOD = load_module("attack_kb", "attack_kb.py")
 OWASP_MOD = load_module("owasp_kb", "owasp_kb.py")
 WIFI_MOD = load_module("wifi_integration", "wifi_integration.py")
 VIZ_EMBED_MOD = load_module("viz_embed", "viz_embed.py")
+AI_MOD = load_module("ai_calling", "ai_calling.py")
 
 
 def audit_counts():
@@ -180,6 +184,9 @@ class Shell:
         style.configure("TEntry", fieldbackground=CARD, foreground=TEXT,
                         bordercolor=BORDER, lightcolor=BORDER,
                         darkcolor=BORDER, insertcolor=TEXT)
+        style.configure("Vertical.TScrollbar", background=CARD,
+                        troughcolor=BG, bordercolor=BORDER,
+                        arrowcolor=TEXT)
 
     def close(self) -> None:
         """关职业窗口：先停仪表盘的扫描子进程，再关窗口。
@@ -251,6 +258,53 @@ class Shell:
         entry = ttk.Entry(frame, width=width, show=show)
         entry.pack(side="left", fill="x", expand=True)
         return entry
+
+    def _scrollable(self, page) -> ttk.Frame:
+        """把一个页签包进可纵向滚动的容器：Canvas + 纵向滚动条。
+
+        页签内容比窗口高时（AI 调用页签），滚轮 / 拖滚动条可
+        翻到下面的面板。只改容器，不动里面的面板逻辑与样式。
+        滚轮只在指针落在该页签内容上时才滚这个 Canvas，
+        不影响其他页签和小文本框自己的滚动。
+        """
+        bar = ttk.Scrollbar(page, orient="vertical")
+        bar.pack(side="right", fill="y")
+        canvas = tk.Canvas(page, bg=BG, highlightthickness=0,
+                           yscrollcommand=bar.set)
+        canvas.pack(side="left", fill="both", expand=True)
+        bar.configure(command=canvas.yview)
+        inner = ttk.Frame(canvas)
+        win = canvas.create_window((0, 0), window=inner, anchor="nw")
+        inner.bind("<Configure>",
+                   lambda _e: canvas.configure(
+                       scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>",
+                    lambda e: canvas.itemconfigure(win, width=e.width))
+
+        def _over_inner(event) -> bool:
+            under = event.widget.winfo_containing(event.x_root,
+                                                  event.y_root)
+            while under is not None:
+                if under == inner:
+                    return True
+                parent = under.winfo_parent()
+                under = under.nametowidget(parent) if parent else None
+            return False
+
+        def _scroll(event) -> None:
+            if not _over_inner(event):
+                return
+            if event.num == 4:
+                canvas.yview_scroll(-1, "units")
+            elif event.num == 5:
+                canvas.yview_scroll(1, "units")
+            else:
+                canvas.yview_scroll(-1 * int(event.delta / 120), "units")
+
+        canvas.bind_all("<MouseWheel>", _scroll)
+        canvas.bind_all("<Button-4>", _scroll)
+        canvas.bind_all("<Button-5>", _scroll)
+        return inner
 
     # -- 仪表盘 --------------------------------------------------------------
     def _build_dashboard(self) -> None:
@@ -821,6 +875,8 @@ class Shell:
     def _build_attack(self) -> None:
         tab = ttk.Frame(self.notebook)
         self.notebook.add(tab, text="AI 调用")
+        # 内容比窗口高：包进滚动容器，滚轮可翻到底部面板。
+        tab = self._scrollable(tab)
         ttk.Label(tab, text="演练模式：只记计划与校验，不运行工具、不发包、不填假结果。",
                   foreground=AMBER).pack(anchor="w", padx=12, pady=(10, 0))
         self.ak_status = tk.StringVar(value="Kill Switch：未知；会话：未登记")
@@ -930,6 +986,172 @@ class Shell:
         self.ak_log = self._textbox(tab, height=3)
         self.ak_refresh()
         self.ak_refresh_tools()
+        self._build_ai_panels(tab)
+
+    # -- 本地 AI：真模型（ai_calling.py）--------------------------------------
+    def _ai(self):
+        if AI_MOD is None:
+            raise RuntimeError("同目录没有 ai_calling.py。")
+        if getattr(self, "_ai_obj", None) is None:
+            self._ai_obj = AI_MOD.AICalling()
+        return self._ai_obj
+
+    def _build_ai_panels(self, tab) -> None:
+        ttk.Label(tab, text="本地 AI（真模型 local，Ollama 127.0.0.1:11434）："
+                  "诊断 / 选方法 / 写草稿是真问模型；工具只提议、不执行。",
+                  foreground=GREEN).pack(anchor="w", padx=12, pady=(10, 0))
+        self.ai_status = tk.StringVar(value="模型：未检查")
+        ttk.Label(tab, textvariable=self.ai_status,
+                  foreground=MUTED).pack(anchor="w", padx=12)
+        row = ttk.Frame(tab)
+        row.pack(fill="x", padx=12, pady=3)
+        ttk.Button(row, text="检查模型", command=self.ai_check_model,
+                   style="Primary.TButton").pack(side="left")
+        ttk.Button(row, text="AI 诊断", command=self.ai_diagnose,
+                   style="Primary.TButton").pack(side="left", padx=6)
+        ttk.Label(row, text="诊断只读，Kill Switch 锁定时也能看。",
+                  foreground=MUTED).pack(side="left")
+        self.ai_diag_box = self._textbox(tab, height=4)
+        ttk.Label(tab, text="AI 选方法（知识库先行：先查 PTES / ATT&CK / OWASP，"
+                  "查不到就明说；模型在允许列表里选一个）",
+                  foreground=GREEN).pack(anchor="w", padx=12, pady=(6, 0))
+        self.ai_target = self._row(tab, "目标（类型/标识）")
+        self.ai_target.insert(0, "asus3000 WPS")
+        self.ai_bssid = self._row(tab, "目标 BSSID（提议用）")
+        self.ai_bssid.insert(0, "60:CF:84:66:DE:1D")
+        row2 = ttk.Frame(tab)
+        row2.pack(fill="x", padx=12, pady=3)
+        ttk.Button(row2, text="AI 选方法", command=self.ai_select_method,
+                   style="Primary.TButton").pack(side="left")
+        ttk.Button(row2, text="提议这个工具（只提议，不执行）",
+                   command=self.ai_propose).pack(side="left", padx=6)
+        ttk.Label(row2, text="提议要已登记会话 + 未锁定 + 快照内目标。",
+                  foreground=MUTED).pack(side="left")
+        self.ai_method_box = self._textbox(tab, height=5)
+        ttk.Label(tab, text="AI 写报告草稿（只取已确认且字段全的发现，"
+                  "缺字段的列出不进；模型不在就不写）",
+                  foreground=GREEN).pack(anchor="w", padx=12, pady=(6, 0))
+        row3 = ttk.Frame(tab)
+        row3.pack(fill="x", padx=12, pady=3)
+        ttk.Button(row3, text="AI 写报告草稿", command=self.ai_draft_report,
+                   style="Primary.TButton").pack(side="left")
+        self.ai_report_box = self._textbox(tab, height=5)
+
+    def _ai_register_session(self) -> None:
+        serial = self.ak_serial.get().strip()
+        if not serial:
+            raise RuntimeError("先在上面“已批准会话序号”里填序号并点登记。")
+        self._ai().set_session_approved(serial, getpass.getuser())
+
+    def ai_check_model(self) -> None:
+        try:
+            st = self._ai().model_status()
+        except Exception as exc:  # noqa: BLE001
+            self.ai_status.set(f"模型检查失败：{exc}")
+            return
+        self.ai_status.set(
+            f"模型 {st['model']}：{'已接通' if st['ok'] else '不可用'}"
+            f"——{st['detail']}")
+
+    def _ai_state(self) -> dict:
+        tasks: dict[str, int] = {}
+        try:
+            for s in self._attack_loop().steps():
+                tasks[s["status"]] = tasks.get(s["status"], 0) + 1
+        except Exception:  # noqa: BLE001
+            pass
+        queue: dict[str, int] = {}
+        try:
+            if QUEUE_MOD is not None:
+                for it in QUEUE_MOD.FalsePositiveQueue().sorted_items():
+                    queue[it["status"]] = queue.get(it["status"], 0) + 1
+        except Exception:  # noqa: BLE001
+            pass
+        locked = None
+        try:
+            if KS_MOD is not None:
+                locked = bool(KS_MOD.KillSwitch().is_locked())
+        except Exception:  # noqa: BLE001
+            pass
+        wifi = "未知"
+        try:
+            if WIFI_MOD is not None:
+                st = WIFI_MOD.find_viz_platform()
+                wifi = ("已找到" if st.get("found") else "未找到")
+        except Exception:  # noqa: BLE001
+            pass
+        aps = 0
+        try:
+            if getattr(self, "_viz_dash", None) is not None:
+                aps = len(getattr(self._viz_dash, "aps", []) or [])
+        except Exception:  # noqa: BLE001
+            pass
+        return {"aps": aps, "tasks": tasks, "queue": queue,
+                "alerts": 0, "kill_switch_locked": locked, "wifi": wifi}
+
+    def ai_diagnose(self) -> None:
+        try:
+            res = self._ai().diagnose(self._ai_state())
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showwarning("诊断失败", str(exc))
+            return
+        src = "模型" if res["source"] == "model" else "规则兜底"
+        self._append(self.ai_diag_box,
+                     f"【AI 诊断 · 来源：{src}】\n{res['text']}"
+                     + (f"\n注：{res.get('note', '')}"
+                        if res.get("note") else ""))
+
+    def ai_select_method(self) -> None:
+        try:
+            res = self._ai().select_method(self.ai_target.get())
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showwarning("选方法失败", str(exc))
+            return
+        hits = "\n".join(
+            f"- [{h['kb']}] {h['title']}（{h['ref']}）：{h['snippet']}"
+            for h in res.get("kb_hits", [])) or "知识库无命中。"
+        self._last_method = res.get("method")
+        self._append(self.ai_method_box,
+                     f"【AI 选方法 · 来源：{res['source']}】\n"
+                     f"知识库命中：\n{hits}\n"
+                     f"模型选的方法：{res.get('method') or '没选'}\n"
+                     f"{res.get('reason') or ''}"
+                     + (f"\n注：{res.get('note', '')}"
+                        if res.get("note") else ""))
+
+    def ai_propose(self) -> None:
+        method = getattr(self, "_last_method", None)
+        if not method:
+            messagebox.showwarning("没选方法", "先点“AI 选方法”，模型选出方法再提议。")
+            return
+        try:
+            self._ai_register_session()
+            prop = self._ai().propose_tool(
+                method, self.ai_bssid.get(), actor=getpass.getuser())
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showwarning("提议被拒", str(exc))
+            return
+        self._append(self.ai_method_box,
+                     f"【已提议 {prop['proposal_id']}，只提议、没执行】\n"
+                     f"动作：{prop['action']} 目标：{prop['bssid']} "
+                     f"校验：{prop['check_reason']}\n"
+                     "执行是另外的人工步骤：WiFi 走 WiFi 页签，"
+                     "攻击走上面“批准 / 演练执行”。")
+
+    def ai_draft_report(self) -> None:
+        try:
+            findings = CLOSEOUT_MOD.Closeout().confirmed_findings()
+            res = self._ai().draft_report_section(findings)
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showwarning("写草稿失败", str(exc))
+            return
+        excl = "\n".join(
+            f"- {e['finding_id']}：{e['reason']}"
+            for e in res.get("excluded", [])) or "无"
+        self._append(self.ai_report_box,
+                     f"【AI 写报告草稿 · 来源：{res['source']}】\n"
+                     f"{res.get('text') or res.get('note', '')}\n"
+                     f"被排除的：\n{excl}")
 
     def _ak_selected(self) -> str:
         sel = self.ak_tree.selection()

@@ -1,0 +1,23 @@
+[
+  {
+    "document_id": "PTES-2-WIFI-001",
+    "title": "WiFi 侦察与握手捕获：WPS 与四次握手（骨架登记）",
+    "source": "http://www.pentest-standard.org/index.php/Main_Page",
+    "version": "主站 2014 年大改后版本",
+    "sha256": "8792791dad57599b4a272dbaa186fe5b239e880ecb896a6005eff868eb4a9c5e",
+    "license": "未标明",
+    "ingest_date": "2026-11-30",
+    "applicable_devices": "WiFi 目标 / 无线网卡（监听模式）",
+    "tags": [
+      "ptes-2-intel",
+      "WiFi",
+      "WPS",
+      "握手",
+      "扫描"
+    ],
+    "stage": "ptes-2-intel",
+    "source_location": "Intelligence Gathering（骨架登记；SHA-256 为占位，取到固定版本原件后复算；全文未入）",
+    "timeliness": "须与现行标准对照",
+    "platform_mapping": "WiFi 安全实验 · 实时扫描链（airodump-ng 全信道跳频）→ 锁定目标；WPS/握手捕获走 attack_loop 演练立项，执行须人批准。方法骨架登记，无全文、无实测结论。"
+  }
+]
