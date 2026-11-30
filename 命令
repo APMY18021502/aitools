@@ -1,0 +1,59 @@
+验码和会话两个工具都在改，改完发你。
+
+全过程命令先给你，按顺序跑，一步一贴结果：
+
+发新码，口令至少 8 位，贴回序号就行，别贴完整码和口令：
+bash
+python3 admin-issuer.py issue
+验码，应走到待批准、未消费：
+bash
+python3 platform-verify.py verify
+登录跑完整 demo，口令通过那一刻消费，锁定 asus3000，测 wps 放行，空行结束：
+bash
+python3 platform-session.py login-demo
+bash
+60:CF:84:66:DE:1D,asus3000,6
+bash
+wps 60:CF:84:66:DE:1D
+导入并查整条链，应有 7 类事件：
+bash
+python3 platform-audit.py import-existing
+bash
+python3 platform-audit.py trace --serial 20261128-0002
+
+机器码是稳定的，重跑一次探针就出来了
+python3 machine-code-probe.py
+机器码：    MC1-A3B0-B7C2-D954-E157-F27F-C712-4887-8C39
+machine_hash：a3b0b7c2d954e157f27fc71248878c3977f96fc644d5f7c4335cbd1c6b8cf5de
+
+python3 machine-code-probe.py
+=== 共用核心 · 机器码实测（第 1 步）===
+机器码：    MC1-A3B0-B7C2-D954-E157-F27F-C712-4887-8C39
+machine_hash：a3b0b7c2d954e157f27fc71248878c3977f96fc644d5f7c4335cbd1c6b8cf5de
+本次运行内稳定：是（连算两次一致）
+入码来源：1 项
+来源明细（present=可用 / filtered=占位值已剔除 / missing=读不到）：
+  - dmi_board_serial     missing   指纹 -
+  - dmi_product_serial   missing   指纹 -
+  - dmi_product_uuid     missing   指纹 -
+  - machine_id           present   指纹 9d5737583e5c
+
+下一步：在另一台自有机器上跑同一个脚本；再在本机重启后重跑一次。
+三次的 machine_hash 满足“同机两次相同、两机不同”，第 1 步才算实测通过。
+贴回时只贴机器码、machine_hash 和来源明细，不要贴任何原始序列号。
+
+┌──(apny㉿apny)-[/media/data/aitools]
+└─$  python3 admin-issuer.py issue
+录入 machine_hash（探针输出的 64 位那一行）：a3b0b7c2d954e157f27fc71248878c3977f96fc644d5f7c4335cbd1c6b8cf5de
+录入机器码展示形 MC1-...（可直接回车跳过，但建议录入做交叉核对）：
+定本次管理员口令（至少 8 位，输入不显示）：
+再输一次确认：
+签发成功（已先写入签发日志第 3 条，哈希链已续上）。
+  序号：20261129-0001
+  机器：MC1-A3B0-B7C2-D954-E157-F27F-C712-4887-8C39
+  时效：一码一次启动（launch_allowance=1）
+  注册码（一行，交给操作者；不要和口令放同一条消息发）：
+VZREG1.eyJhZG1pbl92ZXJpZmllciI6InBia2RmMl9zaGEyNTYkMjYwMDAwJHdWZzJLMEtkQ0g0dlJ4MTZnZGdUOUEkTlhtUVU3RVhzcjhVNk02ZDA3UUxYY2d4RFVnYm42RTVmNFh2YWNpT1pxdyIsImlzc3VlZF9hdCI6IjIwMjYtMTEtMjlUMTQ6NDk6MjIrMDg6MDAiLCJsYXVuY2hfYWxsb3dhbmNlIjoxLCJtYWNoaW5lX2hhc2giOiJhM2IwYjdjMmQ5NTRlMTU3ZjI3ZmM3MTI0ODg3OGMzOTc3Zjk2ZmM2NDRkNWY3YzQzMzVjYmQxYzZiOGNmNWRlIiwibm9uY2UiOiIzOTBmMWIxNWJiOTBiMmY0NjIzM2VmNjc5MzgwOTY3MCIsInNlcmlhbCI6IjIwMjYxMTI5LTAwMDEiLCJ2IjoxfQ.U1U20TG6Hif7jrtMdKs74z0d6awm_oThrafGI4ugw-EAxCcYLZrHXS8tlspIR9p29suwyhul5LqCafne5LH0AQ
+  口令是你刚才定的那个，只活这一次启动，码消费/撤销后同时失效。
+
+

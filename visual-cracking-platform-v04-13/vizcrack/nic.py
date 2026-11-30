@@ -1,0 +1,654 @@
+"""Network-card panel — per-interface mode / channel / state.
+
+Interfaces (verified layout on the user's host Kali):
+  wlan1    RTL8812AU USB, MAC 48:8f:4c:81:c0:fe — managed, connects to
+           the target network. NEVER set wlan1 itself to monitor
+           (captures 0); monitor goes via wlan1mon.
+  wlan1mon virtual monitor interface — capture / injection only.
+  wlan0    onboard AX200 — managed, backup / fallback scan.
+  eth0     wired — primary internet, status display only.
+
+Parsing is defensive: `iw` / `ip` may be missing in the sandbox,
+and their output varies. Never stop NetworkManager, never run
+`airmon-ng check kill` (it kills the wired link).
+"""
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import subprocess
+
+INTERFACES = ("wlan1", "wlan1mon", "wlan0", "eth0")
+WLAN1_MAC = "48:8F:4C:81:C0:FE"
+
+# --- hardware detection (v0.4.11) ---------------------------------------
+# The panel used to only enumerate interfaces via `iw dev` / `ip
+# link`, and the RTL8812AU / AX200 labels were hardcoded notes tied
+# to interface names — attack flows assumed wlan1/wlan1mon by name,
+# which breaks on another machine with different names. Detection
+# reads the driver + USB/PCI IDs per interface and maps them to a
+# chipset; unknown IDs are reported honestly as 未知芯片, never
+# guessed. Injection is reported as 未测 unless the chipset is in
+# INJECTION_PROVEN with its exact measured result — never claimed
+# from the chipset name alone, and no live injection probe is run.
+CHIPSET_MAP = {
+    ("0bda", "8812"): "RTL8812AU",
+    ("0bda", "8814"): "RTL8814AU",
+    ("8086", "2723"): "AX200",
+    ("0e8d", "7612"): "MT7612U",
+    ("0cf3", "9271"): "AR9271",
+}
+# Drivers that name exactly one chip (used only when sysfs IDs are
+# missing — never for a driver that covers a whole family, e.g.
+# iwlwifi, which stays 未知芯片 without its PCI ID).
+DRIVER_CHIPSET = {
+    "rtw88_8812au": "RTL8812AU",
+    "rtl8812au": "RTL8812AU",
+}
+UNKNOWN_CHIPSET = "未知芯片"
+# Measured on the user's host Kali only — nothing else is "proven".
+INJECTION_PROVEN = {
+    # 2026-11-13: monitor+injection verified (2.4G CH6, 5G CH36 vs
+    # asus3000-5G). 2026-11-17: 5G directed injection 30/30,
+    # 2.4G directed 0/30, broadcast works only while wlan1 stays
+    # connected to the target.
+    "RTL8812AU": "已测：5G 定向 30/30；2.4G 定向 0/30；广播仅 wlan1 连接时可用（2026-11-17）",
+}
+
+
+def _norm_hex_id(text: str) -> str:
+    return (text or "").strip().lower().removeprefix("0x")
+
+
+def chipset_for(vendor: str, device: str, driver: str = "") -> str:
+    """Chipset name from USB/PCI IDs, else from an unambiguous
+    driver name, else 未知芯片 (never guessed)."""
+    key = (_norm_hex_id(vendor), _norm_hex_id(device))
+    if key in CHIPSET_MAP:
+        return CHIPSET_MAP[key]
+    if (driver or "") in DRIVER_CHIPSET:
+        return DRIVER_CHIPSET[driver]
+    return UNKNOWN_CHIPSET
+
+
+def injection_note(chipset: str) -> str:
+    """Injection status: exact measured result for proven chipsets,
+    '未测' for everything else (never claimed from the name)."""
+    return INJECTION_PROVEN.get(chipset, "未测")
+
+
+def _run(cmd: list[str], timeout: int = 5) -> str:
+    if shutil.which(cmd[0]) is None:
+        return ""
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return out.stdout + out.stderr
+    except (subprocess.TimeoutExpired, OSError):
+        return ""
+
+
+def run_commands(commands: list[list[str]], timeout: int = 10) -> list[dict]:
+    """Run a list of commands, return [{'cmd', 'rc', 'out'}] (pure IO helper)."""
+    results = []
+    for cmd in commands:
+        if not cmd or shutil.which(cmd[0]) is None:
+            results.append({"cmd": cmd, "rc": None, "out": f"命令缺失：{cmd[0] if cmd else ''}"})
+            continue
+        try:
+            out = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+            results.append({"cmd": cmd, "rc": out.returncode, "out": (out.stdout + out.stderr).strip()})
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            results.append({"cmd": cmd, "rc": None, "out": str(exc)})
+    return results
+
+
+def privileged(cmd: list[str]) -> list[str]:
+    """Prefix a root-only command with pkexec when needed (v0.4.4).
+
+    The v2 script's iw/ip steps need root. The platform used to run
+    the script directly, so launched as a normal user it aborted at
+    step 3 with rc=255 (Kali 2026-11-23: script echoes stop after
+    step 2, wlan1mon never rebuilt, pre-flight ✗). pkexec pops the
+    normal graphical password prompt — no sudoers change, no stored
+    credential. Already root or no pkexec: run direct as before.
+    If the user cancels the prompt, the caller logs rc/out and the
+    terminal fallback (sudo ~/setup-wlan1mon-v2.sh 6) still applies.
+    """
+    if os.geteuid() == 0:
+        return cmd
+    if shutil.which("pkexec"):
+        return ["pkexec"] + cmd
+    return cmd
+
+
+def parse_iw_dev(text: str) -> dict[str, dict]:
+    """Parse `iw dev` output into {iface: {type, channel, phy, ...}}.
+
+    v0.4.11: also captures the phy#N line above each interface —
+    hardware detection needs the phy for `iw phy <phy> info`.
+    """
+    result: dict[str, dict] = {}
+    current: str | None = None
+    phy = ""
+    for line in text.splitlines():
+        m = re.match(r"\s*phy#(\d+)", line)
+        if m:
+            phy = f"phy{m.group(1)}"
+            continue
+        m = re.match(r"\s*Interface\s+(\S+)", line)
+        if m:
+            current = m.group(1)
+            result[current] = {"mode": "", "channel": "", "phy": phy}
+            continue
+        if current is None:
+            continue
+        m = re.search(r"\btype\s+(\S+)", line)
+        if m:
+            result[current]["mode"] = m.group(1)
+        m = re.search(r"channel\s+(\d+)", line)
+        if m:
+            result[current]["channel"] = m.group(1)
+    return result
+
+
+def parse_ethtool_i(text: str) -> dict:
+    """Parse `ethtool -i <iface>` — returns {'driver':.., 'bus-info':..}."""
+    out: dict = {}
+    m = re.search(r"^driver:\s*(\S+)", text, re.MULTILINE)
+    if m:
+        out["driver"] = m.group(1)
+    m = re.search(r"^bus-info:\s*(\S+)", text, re.MULTILINE)
+    if m:
+        out["bus-info"] = m.group(1)
+    return out
+
+
+def parse_lsusb_ids(text: str) -> list[tuple[str, str]]:
+    """Known chipset IDs in `lsusb` output: 'ID 0bda:8812 ...'."""
+    found: list[tuple[str, str]] = []
+    for m in re.finditer(r"\bID\s+([0-9a-fA-F]{4}):([0-9a-fA-F]{4})\b", text):
+        key = (m.group(1).lower(), m.group(2).lower())
+        if key in CHIPSET_MAP and key not in found:
+            found.append(key)
+    return found
+
+
+def parse_lspci_n_ids(text: str) -> list[tuple[str, str]]:
+    """Known chipset IDs in `lspci -n` output: '8086:2723 ...'."""
+    found: list[tuple[str, str]] = []
+    for m in re.finditer(r"\b([0-9a-fA-F]{4}):([0-9a-fA-F]{4})\b", text):
+        key = (m.group(1).lower(), m.group(2).lower())
+        if key in CHIPSET_MAP and key not in found:
+            found.append(key)
+    return found
+
+
+def parse_iw_phy_info_modes(text: str) -> set[str]:
+    """Supported interface modes from `iw phy <phy> info`.
+
+    Parses the block after 'Supported interface modes:' — each
+    '* <mode>' line, until the first non-'*' line. Returns a set
+    like {'managed', 'monitor', 'AP'}; empty when absent.
+    """
+    modes: set[str] = set()
+    in_block = False
+    for line in text.splitlines():
+        if "Supported interface modes:" in line:
+            in_block = True
+            continue
+        if not in_block:
+            continue
+        m = re.match(r"\s*\*\s*(.+?)\s*$", line)
+        if m:
+            modes.add(m.group(1))
+        else:
+            break
+    return modes
+
+
+def parse_iw_dev_info(text: str) -> dict:
+    """Parse `iw dev wlan1mon info` — returns {'mode':..,'channel':..}.
+
+    Known quirk: rtw88 reports 'fixed channel wlan1mon: -1' while
+    capturing correctly, so a '-1' channel is NOT proof of failure;
+    the caller must check the actual channel line, and the v2 script
+    reports its own PASS/FAIL.
+    """
+    mode = ""
+    channel = ""
+    m = re.search(r"\btype\s+(\S+)", text)
+    if m:
+        mode = m.group(1)
+    m = re.search(r"channel\s+(\d+)", text)
+    if m:
+        channel = m.group(1)
+    return {"mode": mode, "channel": channel}
+
+
+def parse_ip_link(text: str) -> dict[str, str]:
+    """Parse `ip link` state lines into {iface: UP/DOWN/...}."""
+    result: dict[str, str] = {}
+    for line in text.splitlines():
+        m = re.match(r"\d+:\s+(\S+):\s+<([^>]*)>\s+.*state\s+(\w+)", line)
+        if m:
+            result[m.group(1).rstrip(":")] = m.group(3)
+    return result
+
+
+def parse_ip_link_flags(text: str) -> dict[str, str]:
+    """Parse `ip link` flag lists into {iface: 'BROADCAST,MULTICAST,UP,...'}."""
+    result: dict[str, str] = {}
+    for line in text.splitlines():
+        m = re.match(r"\d+:\s+(\S+):\s+<([^>]*)>", line)
+        if m:
+            result[m.group(1).rstrip(":")] = m.group(2)
+    return result
+
+
+def _read_file(path: str) -> str:
+    try:
+        with open(path, encoding="utf-8", errors="ignore") as fh:
+            return fh.read().strip()
+    except OSError:
+        return ""
+
+
+def _fallback_known_ids(driver: str) -> tuple[str, str] | None:
+    """Single-device fallback when sysfs IDs are missing (v0.4.11).
+
+    The bus is chosen from the driver name — USB drivers (rtw*,
+    mt76*, ath9k_htc, 88XXau, rtl*) read lsusb, PCI drivers
+    (iwlwifi, ath10k/ath11k, rtw89, ...) read `lspci -n`. Returns
+    the one known chipset ID found, or None when the driver is
+    unknown or there are zero or several matches — never guess
+    which device belongs to the interface.
+    """
+    drv = driver or ""
+    usbish = drv.startswith(("rtw", "mt76", "ath9k", "88", "rtl")) or "usb" in drv
+    pcish = drv.startswith(("iwlwifi", "ath10k", "ath11k", "rtw89", "brcmfmac"))
+    found: list[tuple[str, str]] = []
+    if usbish:
+        for key in parse_lsusb_ids(_run(["lsusb"])):
+            if key not in found:
+                found.append(key)
+    if pcish:
+        for key in parse_lspci_n_ids(_run(["lspci", "-n"])):
+            if key not in found:
+                found.append(key)
+    if len(found) == 1:
+        return found[0]
+    return None
+
+
+def detect_iface_hardware(iface: str,
+                          sysfs_base: str = "/sys/class/net") -> dict:
+    """Per-interface hardware detection (v0.4.11).
+
+    Driver: sysfs driver symlink basename, else `ethtool -i`.
+    USB/PCI IDs: /sys/class/net/<iface>/device/{vendor,device},
+    else the single-device lsusb/lspci fallback. Chipset: mapped
+    from the IDs (or an unambiguous driver name), else 未知芯片.
+    Phy: phy80211/name, else the `iw dev` phy#N line. Missing
+    tools/files yield '' / 未知芯片 — never guessed, never raised.
+    """
+    info: dict = {"name": iface, "driver": "", "vendor": "", "device": "",
+                  "chipset": UNKNOWN_CHIPSET, "phy": ""}
+    dev_dir = os.path.join(sysfs_base, iface, "device")
+    try:
+        target = os.readlink(os.path.join(dev_dir, "driver"))
+        info["driver"] = os.path.basename(target.rstrip("/"))
+    except OSError:
+        pass
+    info["phy"] = _read_file(os.path.join(sysfs_base, iface, "phy80211", "name"))
+    info["vendor"] = _norm_hex_id(_read_file(os.path.join(dev_dir, "vendor")))
+    info["device"] = _norm_hex_id(_read_file(os.path.join(dev_dir, "device")))
+    if not info["driver"]:
+        info["driver"] = parse_ethtool_i(_run(["ethtool", "-i", iface])).get("driver", "")
+    if not info["vendor"] or not info["device"]:
+        ids = _fallback_known_ids(info["driver"])
+        if ids:
+            info["vendor"], info["device"] = ids
+    if not info["phy"]:
+        info["phy"] = parse_iw_dev(_run(["iw", "dev"])).get(iface, {}).get("phy", "")
+    info["chipset"] = chipset_for(info["vendor"], info["device"], info["driver"])
+    return info
+
+
+def monitor_supported(iface: str, phy: str = "") -> tuple[bool | None, set[str]]:
+    """Monitor-mode support from `iw phy <phy> info` (v0.4.11).
+
+    Returns (supported, modes): supported True/False, or None when
+    the phy or `iw` is unavailable (unknown, not False).
+    """
+    if not phy:
+        phy = detect_iface_hardware(iface).get("phy", "")
+    if not phy:
+        return None, set()
+    modes = parse_iw_phy_info_modes(_run(["iw", "phy", phy, "info"]))
+    if not modes:
+        return None, modes
+    return "monitor" in modes, modes
+
+
+def detect_interfaces(sysfs_base: str = "/sys/class/net") -> list[dict]:
+    """All interfaces with hardware + capability info (v0.4.11).
+
+    Wireless interfaces come from `iw dev`, wired ones (not in
+    `iw dev`, e.g. eth0) from `ip link`. Each row carries name,
+    mode, channel, state, driver, chipset, vendor/device IDs, phy,
+    monitor support (True/False/None=unknown), injection note, and
+    role. Roles come from auto-selection; detection itself never
+    invents an interface.
+    """
+    iw = parse_iw_dev(_run(["iw", "dev"]))
+    ip = parse_ip_link(_run(["ip", "link"]))
+    rows: list[dict] = []
+    for name, entry in iw.items():
+        hw = detect_iface_hardware(name, sysfs_base)
+        mon, _modes = (None, set())
+        if hw.get("phy"):
+            mon, _modes = monitor_supported(name, hw["phy"])
+        rows.append({
+            "name": name, "wireless": True,
+            "mode": entry.get("mode", ""), "channel": entry.get("channel", ""),
+            "state": ip.get(name, ""), "phy": hw.get("phy", ""),
+            "driver": hw.get("driver", ""), "chipset": hw.get("chipset", UNKNOWN_CHIPSET),
+            "vendor": hw.get("vendor", ""), "device": hw.get("device", ""),
+            "monitor": mon, "injection": injection_note(hw.get("chipset", UNKNOWN_CHIPSET)),
+            "role": "", "note": "",
+        })
+    for name in ip:
+        if name in iw:
+            continue
+        rows.append({
+            "name": name, "wireless": False,
+            "mode": "", "channel": "", "state": ip.get(name, ""),
+            "phy": "", "driver": "", "chipset": "", "vendor": "",
+            "device": "", "monitor": False, "injection": "",
+            "role": "有线", "note": "",
+        })
+    attack, monitor, _reason = auto_select_interfaces(sysfs_base, _rows=rows)
+    for row in rows:
+        if not row["wireless"]:
+            continue
+        if row["name"] == monitor:
+            row["role"] = "监听口"
+        elif row["name"] == attack:
+            row["role"] = "攻击卡"
+        elif row.get("mode") != "monitor":
+            # Any non-monitor wireless mode is a usable managed card
+            # (same P2P-device quirk as auto_select_interfaces below:
+            # this machine's wlan1 reports type P2P-device, not
+            # managed, and must not be demoted to 管理口).
+            row["role"] = "备用"
+        else:
+            row["role"] = "管理口"
+    return rows
+
+
+def auto_select_interfaces(sysfs_base: str = "/sys/class/net",
+                           _rows: list[dict] | None = None) -> tuple[str, str, str]:
+    """Pick attack + monitor interfaces by capability (v0.4.11).
+
+    Monitor: an existing monitor-mode interface if one is up,
+    else a virtual '<attack>mon' to be created. Attack: the best
+    managed wireless interface — proven-injection chipset first,
+    then monitor-capable, then any managed wireless. Returns
+    (attack, monitor, reason). When no wireless interface is
+    detected at all, falls back to the current names
+    (wlan1 / wlan1mon) so existing setups keep working.
+
+    v0.4.11 audit fix (Kali 2026-11-24 13:28, same class as the
+    P2P-device crash): the candidate filter used to require mode
+    in ("managed", ""), but this machine's wlan1 reports type
+    P2P-device (rtw88 quirk) — so the auto-select skipped the card
+    actually associated to the target and picked wlan0 (AX200) as
+    the attack card instead. Any non-monitor wireless mode is a
+    managed candidate as far as nmcli and the channel check are
+    concerned.
+    """
+    rows = _rows if _rows is not None else detect_interfaces(sysfs_base)
+    wireless = [r for r in rows if r.get("wireless")]
+    if not wireless:
+        return "wlan1", "wlan1mon", "未检测到无线网卡，沿用 wlan1 / wlan1mon"
+
+    def _rank(row: dict) -> int:
+        score = 0
+        if row.get("chipset") in INJECTION_PROVEN:
+            score += 4
+        if row.get("monitor") is True:
+            score += 2
+        if row.get("driver"):
+            score += 1
+        return score
+
+    monitor_row = next((r for r in wireless if r.get("mode") == "monitor"), None)
+    candidates = [r for r in wireless if r.get("mode") != "monitor"]
+    attack = ""
+    if candidates:
+        attack = max(candidates, key=_rank)["name"]
+    elif monitor_row:
+        attack = "wlan1"
+    if not attack:
+        attack = wireless[0]["name"]
+    monitor = monitor_row["name"] if monitor_row else f"{attack}mon"
+    reason = (f"攻击卡 {attack}（{next((r.get('chipset', '') for r in wireless if r['name'] == attack), '')}），"
+              f"监听口 {monitor}")
+    return attack, monitor, reason
+
+
+def wlan1mon_ready(monitor_iface: str = "wlan1mon") -> tuple[bool, str]:
+    """Is the monitor interface really usable? (v0.4.2)
+
+    `ip link` reports a monitor interface as ``state UNKNOWN`` (no
+    carrier) even while it is administratively UP and capturing — the
+    v0.4 gate required state == 'UP' and therefore refused a working
+    wlan1mon (Kali 2026-11-20 23:32: airodump was capturing on it
+    while the GUI said 'wlan1mon 未 UP'). Ready = present in `iw dev`
+    as type monitor AND the UP flag set in `ip link`.
+    v0.4.11: the monitor interface name comes from auto-detection
+    (default wlan1mon keeps existing setups working).
+    """
+    iw = parse_iw_dev(_run(["iw", "dev"]))
+    entry = iw.get(monitor_iface)
+    if not entry:
+        return False, f"{monitor_iface} 不存在"
+    if entry.get("mode") != "monitor":
+        return False, f"{monitor_iface} 不是 monitor（{entry.get('mode')}）"
+    flags = parse_ip_link_flags(_run(["ip", "link"])).get(monitor_iface, "")
+    if "UP" not in flags.split(","):
+        return False, f"{monitor_iface} 未 UP（ip link 无 UP 标志）"
+    return True, "monitor 且 UP（state UNKNOWN 是监听口的正常状态）"
+
+
+def _live_mode(iface: str) -> str:
+    """Current `iw dev` mode for one interface ('' when unknown)."""
+    return parse_iw_dev(_run(["iw", "dev"])).get(iface, {}).get("mode", "")
+
+
+def _known_iface(iface: str) -> bool:
+    """Is this a real interface name (live data, or the known list)?"""
+    if iface in INTERFACES:
+        return True
+    iw = parse_iw_dev(_run(["iw", "dev"]))
+    if iface in iw:
+        return True
+    ip = parse_ip_link(_run(["ip", "link"]))
+    return iface in ip
+
+
+def interface_status(sysfs_base: str = "/sys/class/net") -> list[dict]:
+    """Live status for every interface (v0.4.11: detected, not hardcoded).
+
+    Rows carry name, mode, channel, state plus detected driver,
+    chipset, monitor/injection capability and role. When no tool
+    yields anything (sandbox), falls back to the four known names
+    with the hardcoded notes — the GUI never shows an empty panel.
+    """
+    rows = detect_interfaces(sysfs_base)
+    if rows:
+        for row in rows:
+            # Role-based hint from detection — _note_for is only
+            # the no-tools fallback below, never a hardware claim
+            # for a detected interface (its MAC/chipset text is
+            # tied to the user's own Kali names).
+            if not row["wireless"]:
+                row["note"] = "有线主用上网，仅显示状态，不可停"
+            elif row.get("role") == "监听口":
+                row["note"] = "抓包/注入用；停用时删除此接口"
+            elif row.get("role") == "攻击卡":
+                row["note"] = "保持 managed+已连接；不要设 monitor"
+            elif row.get("role") == "备用":
+                row["note"] = "备用扫描"
+            else:
+                row["note"] = ""
+        return rows
+    iw = parse_iw_dev(_run(["iw", "dev"]))
+    ip = parse_ip_link(_run(["ip", "link"]))
+    rows = []
+    for name in INTERFACES:
+        rows.append({
+            "name": name, "wireless": name != "eth0",
+            "mode": iw.get(name, {}).get("mode", "") or ("managed" if name != "wlan1mon" else "monitor"),
+            "channel": iw.get(name, {}).get("channel", ""),
+            "state": ip.get(name, ""),
+            "driver": "", "chipset": UNKNOWN_CHIPSET,
+            "vendor": "", "device": "", "phy": "",
+            "monitor": None, "injection": "未测", "role": "",
+            "note": _note_for(name),
+        })
+    return rows
+
+
+def _note_for(name: str) -> str:
+    return {
+        "wlan1": "RTL8812AU 48:8f:4c:81:c0:fe，保持 managed+已连接；不要设 monitor",
+        "wlan1mon": "虚拟 monitor，抓包/注入用；停用时删除此接口",
+        "wlan0": "AX200 板载，备用扫描",
+        "eth0": "有线主用上网，仅显示状态，不可停",
+    }.get(name, "")
+
+
+def set_channel_command(iface: str, channel: int) -> list[str]:
+    """Channel change for a monitor interface (v0.4.11: any monitor
+    iface, not only wlan1mon — the GUI only enables the button for
+    monitor-mode interfaces)."""
+    return ["iw", "dev", iface, "set", "channel", str(channel)]
+
+
+def switch_channel(channel: int, monitor_iface: str = "wlan1mon",
+                   attack_iface: str = "wlan1") -> tuple[bool, str]:
+    """Auto-switch the monitor interface to `channel` (v0.2), verified after.
+
+    Preferred path: setup-wlan1mon-v2.sh <channel> (rebuilds wlan1mon
+    and reports PASS/FAIL) — only when the monitor interface IS
+    wlan1mon, which is what that script builds. Any other monitor
+    interface goes direct: `iw dev <mon> set channel`. Verification:
+    `iw dev <mon> info` must show the requested channel. Returns
+    (ok, reason); on failure the caller must NOT blind-run on the
+    wrong channel.
+    """
+    try:
+        ch = int(channel)
+    except (TypeError, ValueError):
+        return False, f"信道无效：{channel!r}"
+    if ch < 1:
+        return False, f"信道无效：{ch}"
+    script = setup_wlan1mon_script()
+    if script and monitor_iface == "wlan1mon":
+        res = run_commands([privileged([script, str(ch)])], timeout=30)
+        out = res[0]["out"] if res else ""
+        if res and res[0]["rc"] == 0 and "PASS" in out:
+            return True, f"setup-wlan1mon-v2.sh {ch} PASS"
+        # Script ran but did not report PASS — verify directly.
+    res = run_commands([privileged(set_channel_command(monitor_iface, ch))], timeout=10)
+    if res and res[0]["rc"] not in (0, None):
+        return False, f"换信道失败：{res[0]['out']}"
+    info = parse_iw_dev_info(_run(["iw", "dev", monitor_iface, "info"]))
+    if info.get("channel") == str(ch):
+        return True, f"{monitor_iface} 已切到信道 {ch}（iw dev 验证）"
+    if info.get("channel") in ("", "-1"):
+        # v0.4.6: rtw88 '-1' quirk — wlan1mon never reports a channel,
+        # so this used to fail every attack before reaver even started
+        # (Kali 2026-11-24 00:07: WPS task #5 sat 8 min with no reaver
+        # process at all). Second verification: the attack interface's
+        # own association — an associated station interface DOES
+        # report its channel, and the radio is on that channel. If
+        # the attack interface is on the target channel, the radio
+        # is tuned there no matter what the monitor interface
+        # claims. If it is not associated, the failure stands.
+        atk_ch = parse_iw_dev(_run(["iw", "dev"])).get(attack_iface, {}).get("channel", "")
+        if atk_ch == str(ch):
+            return True, f"信道 {ch}（{attack_iface} 已关联在该信道，收音机已定住；监听口不报信道是 -1 怪象）"
+        return False, f"换信道未验证：iw dev 未报告目标信道（-1 怪象），且 {attack_iface} 未关联在该信道，不要盲跑"
+    return False, f"换信道失败：{monitor_iface} 当前信道 {info.get('channel')}，目标 {ch}"
+
+
+def stop_interface_commands(iface: str, mode: str = "") -> list[list[str]]:
+    """Commands to stop an interface safely (v0.4.11: mode-based).
+
+    Monitor interface: delete the virtual interface (the managed
+    parent stays managed). Managed wireless: disconnect via nmcli
+    only (managed stays no). eth0: NOT stoppable — returns [] and
+    the GUI disables the button. Never touches the NetworkManager
+    service. Unknown names raise ValueError (as before).
+
+    v0.4.11 regression fix (Kali 2026-11-24 13:02): this machine's
+    wlan1 reports `type P2P-device` in `iw dev` (rtw88 quirk, known
+    since 2026-11-20), not `managed`. The old test `mode in
+    ("managed", "")` therefore fell through to ValueError and the
+    GUI crashed on the NIC 启动/停止 button. Any non-monitor mode
+    is a managed device as far as nmcli is concerned, so the
+    managed branch takes every mode except monitor.
+    """
+    if iface == "eth0":
+        return []
+    mode = mode or _live_mode(iface)
+    if mode == "monitor" or (not mode and iface.endswith("mon")):
+        return [privileged(["iw", "dev", iface, "del"])]
+    if mode != "monitor" and _known_iface(iface):
+        return [["nmcli", "device", "disconnect", iface]]
+    raise ValueError(f"未知网卡: {iface}")
+
+
+def start_interface_commands(iface: str, mode: str = "",
+                             parent: str = "wlan1") -> list[list[str]]:
+    """Commands to start / reconnect an interface (v0.2, v0.4.11).
+
+    Managed wireless: nmcli connect (reconnect, managed stays on).
+    Monitor interface: rebuild via the v2 setup script if present
+    and the interface is wlan1mon, else `iw dev <parent> interface
+    add <mon> type monitor` + up. eth0: NOT startable from here —
+    returns [] (display only). Unknown names raise ValueError.
+
+    v0.4.11 regression fix (Kali 2026-11-24 13:02): see
+    stop_interface_commands — wlan1 reports `type P2P-device`,
+    not `managed`, so the managed branch takes every mode except
+    monitor.
+    """
+    if iface == "eth0":
+        return []
+    mode = mode or _live_mode(iface)
+    if mode == "monitor" or (not mode and iface.endswith("mon")):
+        script = setup_wlan1mon_script()
+        if script and iface == "wlan1mon":
+            return [privileged([script, "6"])]
+        return [privileged(["iw", "dev", parent, "interface", "add", iface, "type", "monitor"]),
+                privileged(["ip", "link", "set", iface, "up"])]
+    if mode != "monitor" and _known_iface(iface):
+        return [["nmcli", "device", "connect", iface]]
+    raise ValueError(f"未知网卡: {iface}")
+
+
+def setup_wlan1mon_script() -> str:
+    """Path of the verified v2 setup script on the user's Kali, if present."""
+    candidates = [
+        os.path.expanduser("~/workspace/your_files/setup-wlan1mon-v2.sh"),
+        os.path.expanduser("~/setup-wlan1mon-v2.sh"),
+        os.path.expanduser("~/下載/setup-wlan1mon-v2.sh"),
+    ]
+    for path in candidates:
+        if os.path.exists(path):
+            return path
+    return ""

@@ -1,0 +1,12 @@
+# authorization_id: VIZ-AUTH-2026-1201
+# auth-expires: 2026-12-31
+# auth-sha256: 3bb71dc70d619f7805dd3c1ec196748d1a1370f7dbf20def3bbc75519a9a07cb
+# 约定目标白名单 — 仅这些目标可以进入攻击队列
+# 格式：SSID|BSSID|信道|备注
+# BSSID 不在列表 = 越界拒绝，立即停止。TO-FILL 占位符不算在内，
+# 填好真实 SSID/BSSID/信道之前，绝不攻击。
+# 不要编造 BSSID；1601 / 同学目标的真实值由用户填入。
+asus3000|60:CF:84:66:DE:1D|6|自家 2.4G
+asus3000-5G|60:CF:84:66:DE:1E|36|自家 5G
+# 1601|TO-FILL|TO-FILL|待填：1601 真实 SSID/BSSID/信道
+# 同学目标|TO-FILL|TO-FILL|待填：约定同学目标真实 SSID/BSSID/信道
