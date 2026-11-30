@@ -585,6 +585,41 @@ def switch_channel(channel: int, monitor_iface: str = "wlan1mon",
     return False, f"换信道失败：{monitor_iface} 当前信道 {info.get('channel')}，目标 {ch}"
 
 
+def current_scan_channel(monitor_iface: str = "wlan1mon",
+                         attack_iface: str = "wlan1",
+                         default: int = 6) -> tuple[int, str]:
+    """Channel the live scan should run on (v0.4.14).
+
+    v0.4.13 hardcoded channel 6 in the live-scan thread (gui.py
+    `_scan_thread` called `airodump_command("6", ...)`), so after
+    the user switched wlan1mon to another channel the scan still
+    only saw CH6 APs (Kali 2026-11-25 19:37: only CH6 targets
+    appeared). The scan must follow the monitor interface's
+    current channel instead.
+
+    Priority — the same verification order as switch_channel:
+    1. the monitor interface's own reported channel, when it is a
+       real channel number (1-200);
+    2. the attack interface's associated channel — on this card the
+       radio follows the associated station, and wlan1mon itself
+       reports -1 (rtw88 quirk, see switch_channel);
+    3. `default` (6: asus3000's channel, the long-standing safe
+       fallback) when neither reports a channel.
+    Never raises; unknown/missing data falls through to the default.
+    """
+    try:
+        iw = parse_iw_dev(_run(["iw", "dev"]))
+        mon_ch = (iw.get(monitor_iface, {}).get("channel") or "").strip()
+        if mon_ch.isdigit() and 1 <= int(mon_ch) <= 200:
+            return int(mon_ch), f"{monitor_iface} 当前信道 {mon_ch}"
+        atk_ch = (iw.get(attack_iface, {}).get("channel") or "").strip()
+        if atk_ch.isdigit() and 1 <= int(atk_ch) <= 200:
+            return int(atk_ch), f"{attack_iface} 已关联在信道 {atk_ch}，收音机在该信道"
+    except (ValueError, OSError):
+        pass
+    return default, f"未读到监听口/攻击卡信道，沿用默认信道 {default}"
+
+
 def stop_interface_commands(iface: str, mode: str = "") -> list[list[str]]:
     """Commands to stop an interface safely (v0.4.11: mode-based).
 
@@ -613,7 +648,8 @@ def stop_interface_commands(iface: str, mode: str = "") -> list[list[str]]:
 
 
 def start_interface_commands(iface: str, mode: str = "",
-                             parent: str = "wlan1") -> list[list[str]]:
+                             parent: str = "wlan1",
+                             channel: int = 6) -> list[list[str]]:
     """Commands to start / reconnect an interface (v0.2, v0.4.11).
 
     Managed wireless: nmcli connect (reconnect, managed stays on).
@@ -621,6 +657,11 @@ def start_interface_commands(iface: str, mode: str = "",
     and the interface is wlan1mon, else `iw dev <parent> interface
     add <mon> type monitor` + up. eth0: NOT startable from here —
     returns [] (display only). Unknown names raise ValueError.
+
+    channel (v0.4.14, kept in v0.4.16): the channel the rebuild
+    locks wlan1mon to — it must be the channel the user actually
+    wants, not always 6. The live scan itself hops all channels
+    since v0.4.15; the rebuild channel is only the starting one.
 
     v0.4.11 regression fix (Kali 2026-11-24 13:02): see
     stop_interface_commands — wlan1 reports `type P2P-device`,
@@ -633,7 +674,11 @@ def start_interface_commands(iface: str, mode: str = "",
     if mode == "monitor" or (not mode and iface.endswith("mon")):
         script = setup_wlan1mon_script()
         if script and iface == "wlan1mon":
-            return [privileged([script, "6"])]
+            # v0.4.14 (kept in v0.4.16): lock the channel the rebuild
+            # puts wlan1mon on, not always 6 — the old hardcoded "6"
+            # rebuilt wlan1mon on CH6 even after the user switched
+            # to another channel.
+            return [privileged([script, str(channel)])]
         return [privileged(["iw", "dev", parent, "interface", "add", iface, "type", "monitor"]),
                 privileged(["ip", "link", "set", iface, "up"])]
     if mode != "monitor" and _known_iface(iface):

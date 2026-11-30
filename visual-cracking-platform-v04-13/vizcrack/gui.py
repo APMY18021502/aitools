@@ -380,7 +380,7 @@ class Dashboard:
             self._log_lines.append(f"审计初始化失败：{exc}，主动动作已停用。")
         self.killswitch = KillSwitch(self._base_dir, audit=self.audit)
         self._in_audit_fail = False
-        root.title("可视化自动破解平台 v0.4.15 — 仅约定目标")
+        root.title("可视化自动破解平台 v0.4.16 — 仅约定目标")
         root.configure(bg=BG)
         try:
             root.geometry("1280x900")
@@ -478,7 +478,7 @@ class Dashboard:
         top = tk.Frame(self.root, bg=BG, highlightbackground=BORDER,
                        highlightthickness=1)
         top.pack(fill="x", padx=8, pady=(8, 4))
-        tk.Label(top, text="可视化自动破解平台 v0.4.15", bg=BG, fg=FG,
+        tk.Label(top, text="可视化自动破解平台 v0.4.16", bg=BG, fg=FG,
                  font=("Monospace", 13, "bold")).pack(side="left", padx=8)
         scope_txt = "范围：" + "、".join(
             f"{e.ssid}({e.bssid})" for e in self.scope.entries) or "范围：未加载"
@@ -568,7 +568,7 @@ class Dashboard:
         self.log_text = tk.Text(self.root, bg=CARD, fg=FG, height=7,
                                 font=("Monospace", 10))
         self.log_text.pack(fill="both", expand=True, padx=8, pady=(0, 8))
-        self.log("平台启动 v0.4.15（导员样式 + 职业平台合并核）。范围已加载，仅约定目标。")
+        self.log("平台启动 v0.4.16（导员样式 + 职业平台合并核）。范围已加载，仅约定目标。")
         if self.demo:
             self.log("演示模式：样例数据，不执行任何真实攻击。")
 
@@ -793,6 +793,8 @@ class Dashboard:
                   command=self._deauth_selected_station).pack(side="left", padx=2)
         tk.Button(atk, text="开始实时扫描", bg=CARD, fg=FG,
                   command=self._start_live_scan).pack(side="left", padx=2)
+        tk.Button(atk, text="重建监听口", bg=CARD, fg=FG,
+                  command=self._rebuild_monitor).pack(side="left", padx=2)
         tk.Button(atk, text="停止实时扫描", bg=CARD, fg=FG,
                   command=self._stop_live_scan).pack(side="left", padx=2)
         tk.Button(atk, text="导出报告/证据包", bg=CARD, fg=FG,
@@ -1954,6 +1956,44 @@ class Dashboard:
         runner.run(cmd, timeout_s=30)
 
     # -- live scan (P0) ---------------------------------------------------------
+    def _rebuild_monitor(self) -> None:
+        """Rebuild the monitor interface in-platform (v0.4.14, merged into v0.4.16).
+
+        This is the v2 setup script's job, done inside the platform
+        so the teacher's machine (which has no ~/setup-wlan1mon-v2.sh)
+        can scan too. The script is used when present; otherwise
+        start_interface_commands falls back to `iw dev <parent>
+        interface add <mon> type monitor` + up — no external file
+        needed. The rebuild locks the channel the scan will follow
+        (current_scan_channel), not always 6.
+
+        Safety: refuse while a live scan is running — rebuilding
+        deletes wlan1mon under a running airodump and orphans it
+        (same rule as the script: stop the scan first, rebuild,
+        then start a fresh scan).
+        """
+        if self.demo:
+            self.log("演示模式：重建监听口未执行（样例）。")
+            return
+        if self._scan_proc is not None:
+            self.log("重建监听口被拒：实时扫描正在运行，先点「停止实时扫描」，再重建。")
+            self._alert("扫描正在运行",
+                        "先点「停止实时扫描」，再重建监听口（重建会删掉正在被扫描用的监听口）。")
+            return
+        ch, ch_reason = nic.current_scan_channel(self._monitor_iface,
+                                                 self._attack_iface)
+        cmds = nic.start_interface_commands(self._monitor_iface, channel=ch)
+        for res in nic.run_commands(cmds):
+            self.log(f"重建监听口：{' '.join(res['cmd'])} → rc={res['rc']} {res['out'][:120]}")
+        ready, reason = nic.wlan1mon_ready(self._monitor_iface)
+        self.log(f"重建监听口（信道 {ch}，{ch_reason}）：{'就绪' if ready else '未就绪'}（{reason}）")
+        if not ready:
+            self._alert(f"{self._monitor_iface} 未就绪",
+                        f"重建后 {self._monitor_iface} 仍未就绪（{reason}）。"
+                        f"终端可再跑一次：sudo ~/setup-wlan1mon-v2.sh {ch}")
+        self._refresh_nic()
+        self._refresh_preflight()
+
     def _start_live_scan(self) -> None:
         allowed, gate_reason = self._gate_active_action("live scan")
         if not allowed:
@@ -1965,9 +2005,23 @@ class Dashboard:
             return
         ready, reason = nic.wlan1mon_ready(self._monitor_iface)
         if not ready:
-            self.log(f"实时扫描未启动：{self._monitor_iface} 未就绪（{reason}），先在网卡面板启动 / 重建监听口。")
-            self._alert(f"{self._monitor_iface} 未就绪", f"{self._monitor_iface} 未就绪（{reason}），先启动 / 重建它。")
-            return
+            # v0.4.14: offer the in-platform rebuild here instead of
+            # only telling the user to go fix it elsewhere — when
+            # wlan1mon is missing there is no wlan1mon row in the NIC
+            # panel to click, so "先去网卡面板启动" was a dead end
+            # (Kali 2026-11-25 19:25: wlan1mon missing, scan refused).
+            self.log(f"实时扫描未启动：{self._monitor_iface} 未就绪（{reason}）。")
+            if not self._confirm(
+                    f"{self._monitor_iface} 未就绪",
+                    f"{self._monitor_iface} 未就绪（{reason}）。\n\n"
+                    "现在重建监听口吗？（平台内重建，不用去终端跑脚本）"):
+                self.log("用户取消重建监听口，实时扫描未启动。")
+                return
+            self._rebuild_monitor()
+            ready, reason = nic.wlan1mon_ready(self._monitor_iface)
+            if not ready:
+                self.log(f"实时扫描未启动：重建后 {self._monitor_iface} 仍未就绪（{reason}）。")
+                return
         if self._scan_proc is not None:
             self.log("实时扫描已在运行。")
             return
