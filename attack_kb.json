@@ -21,7 +21,7 @@
     "object_status": "现行",
     "detection_ref": "无（骨架登记，未取整包；检测与缓解待取源后登记）",
     "mitigation_ref": "无（骨架登记，未取整包；检测与缓解待取源后登记）",
-    "source_location": "Enterprise 矩阵 · 凭证访问 TA0006 / T1040 Network Sniffing（整包 v20.1 已取：enterprise-attack-20.1.json，55,277,605 字节，2026-11-05 发布，2026-11-30 取回，SHA-256 已复算，包内已核对 T1040 存在；15 战术表为 2026 年 4 月版本核对，与 v20.1 的逐项差分未做；ATT&CK 无 WiFi 专属技术，本条为最接近映射，见平台对应）",
+    "source_location": "Enterprise 矩阵 · 凭证访问 TA0006 / T1040 Network Sniffing（整包 v20.1 已取：enterprise-attack-20.1.json，55,277,605 字节，2026-11-05 发布，2026-11-30 取回，SHA-256 已复算，包内已核对 T1040 存在；15 战术表已于 2026-11-30 对 v20.1 整包逐项差分复核，15 项全对，无增减/改名/废弃/撤销；ATT&CK 无 WiFi 专属技术，本条为最接近映射，见平台对应）",
     "timeliness": "须与现行标准对照",
     "platform_mapping": "握手捕获（被动嗅探四次握手取认证材料）属 TA0006/T1040；WPS PIN 猜测与离线跑包属 TA0006/T1110，本条只记 T1040 这一半，T1110 未单独登记；平台动作走 attack_loop 演练立项，执行须人批准；无实测结论。"
   }
