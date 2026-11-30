@@ -16,7 +16,7 @@
       "扫描"
     ],
     "stage": "ptes-2-intel",
-    "source_location": "Intelligence Gathering（骨架登记；SHA-256 为占位，取到固定版本原件后复算；全文未入）",
+    "source_location": "Intelligence Gathering（骨架登记；SHA-256 仍为占位：官方无固定版本发布，主站为未版本化 wiki，站内“v1.0”仅为文字描述，ReadTheDocs Release 1.1 为非官方 fork；无可哈希的固定原件，全文未入）",
     "timeliness": "须与现行标准对照",
     "platform_mapping": "WiFi 安全实验 · 实时扫描链（airodump-ng 全信道跳频）→ 锁定目标；WPS/握手捕获走 attack_loop 演练立项，执行须人批准。方法骨架登记，无全文、无实测结论。"
   }

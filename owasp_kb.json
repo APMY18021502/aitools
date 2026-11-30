@@ -2,10 +2,10 @@
   {
     "document_id": "WSTG-INPV-05-R1",
     "title": "Testing for SQL Injection（SQL注入测试）",
-    "source": "https://wstg.owasp.org/",
+    "source": "https://github.com/OWASP/wstg/releases/download/v4.2/wstg-v4.2.pdf",
     "version": "v4.2",
-    "sha256": "e40f84dca72dd58d108a680457cbdc44250565dfef6dba3efff29a2bf8595656",
-    "license": "CC BY-SA（取源时核对）",
+    "sha256": "0f1cd587e62539c9badd23699a99a351bf3468c3601980efa0a3b4a5b6ab6f6e",
+    "license": "Creative Commons 4.0（Copyright (c) 2020 The OWASP Foundation，PDF 原文核对）",
     "ingest_date": "2026-11-30",
     "applicable_devices": "Web 应用 / Web 服务 / 接口",
     "tags": [
@@ -21,7 +21,7 @@
     "ptes_mapping": "ptes-4-vuln 漏洞分析",
     "attack_mapping": "无固定唯一对应（按本次发现的实际行为选技术编号，不预填）",
     "coverage_rule": "本条在项目里只能记测过 / 未测 / 不适用三态",
-    "source_location": "WSTG v4.2 · 输入验证 · Testing for SQL Injection（WSTG-INPV-05），稳定版页面 owasp.github.io（骨架登记；SHA-256 为占位，取到 v4.2 冻结发布全文后复算）",
+    "source_location": "WSTG v4.2 · 输入验证 · Testing for SQL Injection（WSTG-INPV-05，§4.7.5；冻结发布 PDF wstg-v4.2.pdf，10,175,044 字节，2020-12-03 发布，2026-11-30 取回，SHA-256 已复算；正文已核对该测试存在）",
     "timeliness": "现行可用",
     "platform_mapping": "ptes-4-vuln 漏洞分析；平台 Web 测法预留，未实测；注入类只做到证明问题存在为止，不扩大利用深度。"
   }

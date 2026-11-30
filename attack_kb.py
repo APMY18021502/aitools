@@ -11,9 +11,9 @@ ATT&CK 管行为；一条发现同时挂两套标签，PTES 阶段说明
 
 本模块只入企业域战术骨架（15 项战术，见下表），不复制
 ATT&CK 全文，不编技术与子技术清单，不做向量检索。
-全文、技术与子技术、检测与缓解的逐项入库，要等取到
-固定版本的官方整包、走完清单十步之后再做 —— 那是
-下一批的事，不在本模块里。
+全文、技术与子技术、检测与缓解的逐项入库，要等走完
+清单十步之后再做 —— 那是下一批的事，不在本模块里。
+（官方整包 v20.1 已于 2026-11-30 取到，见 PROVENANCE.md。）
 
 依据（不另发明内容）：
 - ~/workspace/your_files/mitre-attack-ingestion-checklist/
@@ -30,19 +30,19 @@ ATT&CK 全文，不编技术与子技术清单，不做向量检索。
   版本号，所以本模块不把 v20 写成已入库版本）
 
 版本纪律（清单铁律，只入固定版本，不入活链接）：
-  PACKAGE_VERSION = None —— 本模块没有取到任何整包，
-  所以没有已入库版本。取源第 1 步必须先写死这一批入
-  哪个域、哪个版本号，再取整包、算哈希、拆分、登记。
-  战术表按 15 项写，是按清单里 2026-11-16 核对的官方
-  矩阵与版本说明；正式入库时仍要按所定版本逐项复核，
-  版本对不上，引用一律停用。
+  PACKAGE_VERSION = "20.1" —— 2026-11-30 已取官方整包
+  enterprise-attack-20.1.json（2026-11-05 发布，55,277,605 字节，
+  SHA-256 已复算，见 PROVENANCE.md）。战术表按 15 项写，是按
+  清单里 2026-11-16 核对的官方矩阵与版本说明（2026 年 4 月版本）；
+  与 v20.1 的逐项差分未做，正式入库前须复核，版本对不上，
+  引用一律停用。
   旧的防御规避（单一战术）已退役：拆分前版本写的
   防御规避，必须按官方跨版本对照逐项落到隐匿或防御削弱，
   并留对照记录；查不到对照依据的标注待确认，不猜着归。
 
 2026-11-30 补一条骨架登记：ATTCK-ENT-T1040-001（WiFi 握手捕获，
 TA0006/T1040；WPS PIN 猜测与离线跑包属 TA0006/T1110，未单独登记）；
-SHA-256 为占位，取到固定版本整包后复算。
+SHA-256 已复算（整包 v20.1，2026-11-30）。
 
 每篇入库文档必填 18 项（八项沿用 + ATT&CK 专用项），
 缺一项 add_doc() 就拒绝，并点名缺哪一项：
@@ -79,9 +79,8 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 
-# 版本纪律：本模块没有取到任何整包，没有已入库版本。
-# 取源第 1 步写死版本号后再填这里；填之前保持 None。
-PACKAGE_VERSION: str | None = None
+# 版本纪律：已取官方整包 v20.1（2026-11-30），见 PROVENANCE.md。
+PACKAGE_VERSION = "20.1"
 PACKAGE_DOMAIN = "企业域"
 # 战术表来源：清单里 2026-11-16 核对的官方矩阵与版本说明，
 # 2026 年 4 月版本防御规避拆成隐匿与防御削弱，战术总数 14 变 15。
@@ -338,9 +337,10 @@ def _check_sha256(value: str) -> None:
 class ATTCKKB:
     """ATT&CK 方法论知识库：企业域 15 战术骨架 + 按清单登记的文档。
 
-    注意：本模块没有取到任何官方整包，没有已入库版本
-    （PACKAGE_VERSION 为 None）。战术表来自清单里 2026-11-16
-    核对的官方矩阵，正式入库时按所定版本逐项复核。
+    已取官方整包 v20.1（enterprise-attack-20.1.json，2026-11-30，
+    SHA-256 已复算）。战术表来自清单里 2026-11-16 核对的官方矩阵
+    （2026 年 4 月版本），与 v20.1 的逐项差分未做，正式入库时
+    按 v20.1 逐项复核。
     """
 
     def __init__(self, data_dir: Path | None = None) -> None:
@@ -518,8 +518,8 @@ def cmd_selftest() -> int:
         check("侦察、资源准备写明无对应（动手前，目标环境之外）",
               kb.get_tactic("TA0043")["ptes_mapping"].startswith("无对应")
               and kb.get_tactic("TA0042")["ptes_mapping"].startswith("无对应"))
-        check("未取整包：PACKAGE_VERSION 为 None，version_info 标未验证",
-              PACKAGE_VERSION is None and kb.version_info()["verified"] is False)
+        check("已取整包 v20.1：PACKAGE_VERSION 为 20.1，version_info 标已验证",
+              PACKAGE_VERSION == "20.1" and kb.version_info()["verified"] is True)
         check("工业控制域暂缓：战术表里没有工控战术",
               all("工控" not in t["name"] and "ICS" not in t["tag"] for t in TACTICS))
         check("按编号可查战术", kb.get_tactic("TA0001")["name"] == "初始访问")

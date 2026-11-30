@@ -14,8 +14,9 @@ WSTG（Web Security Testing Guide，Web 安全测试指南）：
 本模块只入 WSTG v4.2 的 12 个测试类别骨架（类别名、测什么、
 PTES 主要对应、黄金问题），不复制 WSTG 全文，不编逐项测试
 条目与编号，不做向量检索。逐项测试条目、框架与报告部分的
-逐项入库，要等取到 v4.2 冻结发布全文、走完清单十步之后再做
-—— 那是下一批的事，不在本模块里。
+逐项入库，要等走完清单十步之后再做 —— 那是下一批的事，
+不在本模块里。（v4.2 冻结发布 PDF 已于 2026-11-30 取到，
+见 PROVENANCE.md。）
 
 依据（不另发明内容）：
 - ~/workspace/your_files/owasp-testing-guide-ingestion/（WSTG 管
@@ -30,18 +31,18 @@ PTES 主要对应、黄金问题），不复制 WSTG 全文，不编逐项测试
   不是测法也不是判定线，只作背景参考）
 
 版本纪律（清单铁律，只入固定版本，不入活链接）：
-  PACKAGE_VERSION = "v4.2" —— 但本模块没有取到任何冻结发布
-  全文，所以没有已入库的原件。取源第 1 步必须先写死这一批入
-  v4.2 冻结发布，再取原件、算哈希、拆分、登记。类别表按清单里
-  写死的 12 类，正式入库时以所取 v4.2 原件的目录逐项复核，
-  表和原件对不上的以原件为准并留一条对照记录。
+  PACKAGE_VERSION = "v4.2" —— 2026-11-30 已取 v4.2 冻结发布 PDF
+  wstg-v4.2.pdf（2020-12-03 发布，10,175,044 字节，SHA-256 已复算，
+  见 PROVENANCE.md）。类别表按清单里写死的 12 类，正式入库时
+  以所取 v4.2 原件的目录逐项复核，表和原件对不上的以原件为准
+  并留一条对照记录。
   v5.0 开发版不入：add_doc() 收到 version 不是 v4.2 就拒绝。
   活站后来增补的内容不冒充 v4.2 原文，查不到的条目明确返回
   v4.2 无此条。
 
 2026-11-30 补一条骨架登记：WSTG-INPV-05-R1（Testing for SQL Injection，
-WSTG-INPV-05，v4.2 官方稳定版页面核对）；SHA-256 为占位，取到 v4.2
-冻结发布全文后复算。
+WSTG-INPV-05，v4.2 冻结发布 PDF 已取，SHA-256 已复算，正文已核对
+该测试存在于 §4.7.5）。
 
 每篇入库文档必填 19 项（八项沿用 + WSTG 专用项），
 缺一项 add_doc() 就拒绝，并点名缺哪一项：
@@ -82,10 +83,10 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 
-# 版本纪律：只入 v4.2 冻结发布；本模块没有取到冻结发布全文，
-# 所以没有已入库原件（ORIGINAL_PACKAGE = None）。
+# 版本纪律：只入 v4.2 冻结发布；已取冻结发布全文 wstg-v4.2.pdf
+# （2026-11-30），ORIGINAL_PACKAGE 为已入库原件的文件名。
 PACKAGE_VERSION = "v4.2"
-ORIGINAL_PACKAGE: str | None = None
+ORIGINAL_PACKAGE = "wstg-v4.2.pdf"
 CATEGORY_TABLE_SOURCE = "OWASP 入库清单写死的 v4.2 12 类别表（2026-11-16 核对）"
 
 REQUIRED_FIELDS = (
@@ -301,9 +302,8 @@ def _check_sha256(value: str) -> None:
 class OWASPKB:
     """OWASP WSTG 方法论知识库：v4.2 12 个测试类别骨架 + 按清单登记的文档。
 
-    注意：本模块没有取到 v4.2 冻结发布全文，没有已入库原件
-    （ORIGINAL_PACKAGE 为 None）。类别表来自清单写死的 12 类，
-    正式入库时以所取原件的目录逐项复核。
+    已取 v4.2 冻结发布全文 wstg-v4.2.pdf（2026-11-30，SHA-256 已复算）。
+    类别表来自清单写死的 12 类，正式入库时以所取原件的目录逐项复核。
     """
 
     def __init__(self, data_dir: Path | None = None) -> None:
@@ -497,8 +497,8 @@ def cmd_selftest() -> int:
               and "很薄" in kb.get_category("wstg-apit")["platform_work"])
         check("每类别 >=2 个黄金问题",
               all(len(kb.golden_questions(c["tag"])) >= 2 for c in CATEGORIES))
-        check("未取冻结发布全文：ORIGINAL_PACKAGE 为 None，version_info 标未验证",
-              ORIGINAL_PACKAGE is None and kb.version_info()["verified"] is False)
+        check("已取冻结发布全文：ORIGINAL_PACKAGE 为 wstg-v4.2.pdf，version_info 标已验证",
+              ORIGINAL_PACKAGE == "wstg-v4.2.pdf" and kb.version_info()["verified"] is True)
         check("按标签可查类别", kb.get_category("wstg-inpv")["name"] == "输入验证")
         check("按编号前缀可查类别", kb.get_category("WSTG-ATHN")["name"] == "认证")
         check("WSTG 与 ASVS 分开：类别表里没有 ASVS 类别",

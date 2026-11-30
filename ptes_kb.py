@@ -20,7 +20,10 @@ PTES（Penetration Testing Execution Standard，渗透测试执行标准）：
 
 2026-11-30 补一条骨架登记：PTES-2-WIFI-001（WiFi 侦察与握手捕获，
 ptes-2-intel），另给 ptes-2-intel 加两条平台实操黄金问题（只讲平台
-做法，不冒充 PTES 原文）；SHA-256 为占位，取到固定版本原件后复算。
+做法，不冒充 PTES 原文）；SHA-256 仍为占位 —— 官方无固定版本发布
+可哈希（主站为未版本化 wiki，站内“v1.0”仅为文字描述；ReadTheDocs
+Release 1.1 为非官方 fork；2026-11-30 两次直连主站均超时，浏览器
+抓取见 2026-04-24 快照仍为同一套七阶段文字）。
 
 每篇入库文档必填 12 项（清单八项 + PTES 专用的四项），
 缺一项 add_doc() 就拒绝，并点名缺哪一项：
