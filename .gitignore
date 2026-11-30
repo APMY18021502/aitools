@@ -23,8 +23,8 @@ visual-cracking-platform-v04-13/__pycache__/
 visual-cracking-platform-v04-13/vizcrack/__pycache__/
 visual-cracking-platform-v04-13/web/__pycache__/
 # Top-level duplicate copies of the hopping patch (the real ones live in vizcrack/)
-chains.py
-gui.py
+/chains.py
+/gui.py
 # Duplicate download
 platform-session (1).py
 # Editor / OS
