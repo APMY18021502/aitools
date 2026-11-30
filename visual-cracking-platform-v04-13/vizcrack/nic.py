@@ -672,6 +672,13 @@ def start_interface_commands(iface: str, mode: str = "",
         return []
     mode = mode or _live_mode(iface)
     if mode == "monitor" or (not mode and iface.endswith("mon")):
+        # v0.4.16 fix (Kali 2026-11-30): wlan1mon already exists and is
+        # UP -> skip the add, only bring it up. Re-adding an existing
+        # interface fails with rc=233 "Too many open files in system
+        # (-23)" and logs a scary error for a non-problem.
+        ready, _reason = wlan1mon_ready(iface)
+        if ready:
+            return [privileged(["ip", "link", "set", iface, "up"])]
         script = setup_wlan1mon_script()
         if script and iface == "wlan1mon":
             # v0.4.14 (kept in v0.4.16): lock the channel the rebuild
