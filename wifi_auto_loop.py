@@ -1345,7 +1345,7 @@ def cmd_selftest() -> int:
             "    return ['hashcat', '-m', '22000', h, '--show']\n"
             "def pmkid_capture_command(channel, prefix, iface='wlan1'):\n"
             "    return ['hcxdumptool', '-i', iface, '-c', str(channel),\n"
-            "            '--enable_status=1', '-o', prefix + '.pcapng']\n"
+            "            '--rds=1', '-w', prefix + '.pcapng']\n"
             "def pmkid_convert_command(p, h):\n"
             "    return ['hcxpcapngtool', '-o', h, p]\n"
             "def pmkid_tools_present():\n"
@@ -1633,6 +1633,14 @@ def cmd_selftest() -> int:
               any(r["event"] == "gpu_free"
                   and r.get("free_mib") == 417
                   for r in loop16.log_records()))
+        # 17. PMKID 命令用 7.x 写法：--rds 不用 --enable_status，
+        # -w 不用 -o（2026-12-01 真机：老写法直接被 7.1.2 拒了）。
+        cmd = loop16._chains().pmkid_capture_command("6", "PREFIX")
+        check("PMKID 命令用 --rds=1，不用 --enable_status",
+              "--rds=1" in cmd
+              and "--enable_status=1" not in cmd)
+        check("PMKID 命令用 -w 写文件，不用 -o",
+              "-w" in cmd and "-o" not in cmd)
 
     print(f"自检：{passed}/{passed + failed} 通过。")
     print("未覆盖：真实 Kali 上对 asus3000 的真链执行（自检用假链，"

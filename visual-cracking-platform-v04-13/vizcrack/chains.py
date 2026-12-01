@@ -585,9 +585,13 @@ def pmkid_tools_present() -> tuple[bool, str]:
 def pmkid_capture_command(channel: str, prefix: str,
                           iface: str = PMKID_IFACE) -> list[str]:
     """hcxdumptool capture. iface is the PHYSICAL card (wlan1),
-    not the virtual monitor interface — see PMKID_IFACE."""
+    not the virtual monitor interface — see PMKID_IFACE.
+
+    7.x 写法（2026-12-01 真机教训）：hcxdumptool 7.1.2 不认
+    v6 的 --enable_status=1（直接报 unrecognized option 退出，
+    一个包都没抓）和 -o，改成 --rds=1 和 -w。"""
     return ["hcxdumptool", "-i", iface, "-c", str(channel),
-            "--enable_status=1", "-o", prefix + ".pcapng"]
+            "--rds=1", "-w", prefix + ".pcapng"]
 
 
 def pmkid_convert_command(pcapng_path: str, hc22000_path: str) -> list[str]:
