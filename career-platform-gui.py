@@ -25,6 +25,10 @@
                 结果须回填证据位置）；本地 AI 真调起来了
                 （ai_calling.py：Ollama 模型 local，诊断 / 知识库
                 先行选方法 / 写报告草稿，工具只提议不执行）
+  AI 自主（WiFi 页签顶部） 人只选目标、批一次，机器自己跑
+                诊断 -> 选方法 -> WPS / 握手 / PMKID -> 报告草稿
+                （wifi_auto_loop.py；WPS -p 永不自动；只动锁定
+                快照内的一个目标；一键停止只停本轮，不锁急停）
   底账          已跑通：读 platform-audit.py 的底账，验链、按序号查全程
 
 样式：WiFi 深蓝统一（辅导员给的，2026-11-20 定版）：
@@ -49,8 +53,10 @@ from __future__ import annotations
 
 import getpass
 import importlib.util
+import os
 import subprocess
 import sys
+import threading
 import tkinter as tk
 from pathlib import Path
 from tkinter import messagebox, ttk
@@ -98,6 +104,7 @@ OWASP_MOD = load_module("owasp_kb", "owasp_kb.py")
 WIFI_MOD = load_module("wifi_integration", "wifi_integration.py")
 VIZ_EMBED_MOD = load_module("viz_embed", "viz_embed.py")
 AI_MOD = load_module("ai_calling", "ai_calling.py")
+AUTO_LOOP_MOD = load_module("wifi_auto_loop", "wifi_auto_loop.py")
 
 
 def audit_counts():
@@ -195,6 +202,12 @@ class Shell:
         教训）。close_dashboard 走 Dashboard 自己的 _on_close，
         只销毁嵌入框，不动职业窗口本身。
         """
+        loop = getattr(self, "_auto_obj", None)
+        if loop is not None:
+            try:
+                loop.request_stop("close")
+            except Exception:  # noqa: BLE001
+                pass
         if (getattr(self, "_viz_dash", None) is not None
                 and VIZ_EMBED_MOD is not None):
             try:
@@ -1320,6 +1333,9 @@ class Shell:
         # 它自己的门走；共用核心的发码、验码、批准在“审检与注册”页签。
         tab = ttk.Frame(self.notebook)
         self.notebook.add(tab, text="WiFi 安全实验")
+        # AI 自主面板 + 仪表盘加进来后内容比窗口高：包进滚动容器，
+        # 与 AI 调用页签同一套做法（2026-12-01：页面上下滑不动）。
+        tab = self._scrollable(tab)
         self._viz_dash = None
         self._viz_frame = None
         self._viz_embedded = False
@@ -1340,8 +1356,214 @@ class Shell:
                   "仪表盘的扫描子进程。",
                   foreground=MUTED, wraplength=1200,
                   justify="left").pack(anchor="w", padx=12)
+        self._build_auto_panel(tab)
         self._wifi_body = ttk.Frame(tab)
         self._wifi_body.pack(fill="both", expand=True, padx=6, pady=6)
+
+    # -- AI 自主：人只选目标、批一次，机器跑全程 ------------------------------
+    def _build_auto_panel(self, tab) -> None:
+        # 不自动启动任何东西：面板只在人点了“开始自主”后才跑。
+        self._auto_obj = None
+        self._auto_thread = None
+        self._auto_last_seq = 0
+        self._auto_error = ""
+        panel = ttk.Frame(tab)
+        panel.pack(fill="x", padx=12, pady=(6, 0))
+        ttk.Label(panel, text="AI 自主：人只选目标、批一次，机器自己跑"
+                  "诊断 -> 选方法 -> WPS / 握手 / PMKID -> 报告草稿。",
+                  foreground=GREEN).pack(anchor="w")
+        row = ttk.Frame(panel)
+        row.pack(fill="x", pady=3)
+        ttk.Label(row, text="已批准会话序号", width=16).pack(side="left")
+        self.auto_serial = ttk.Entry(row, width=20)
+        self.auto_serial.pack(side="left")
+        ttk.Button(row, text="登记会话", command=self._auto_register,
+                   style="Primary.TButton").pack(side="left", padx=6)
+        self.auto_status = tk.StringVar(value="状态：未登记")
+        ttk.Label(row, textvariable=self.auto_status,
+                  foreground=MUTED).pack(side="left")
+        row2 = ttk.Frame(panel)
+        row2.pack(fill="x", pady=3)
+        ttk.Label(row2, text="目标 BSSID", width=16).pack(side="left")
+        self.auto_bssid = ttk.Entry(row2, width=20)
+        self.auto_bssid.pack(side="left")
+        self.auto_bssid.insert(0, "60:CF:84:66:DE:1D")
+        ttk.Label(row2, text="SSID", width=8).pack(side="left")
+        self.auto_ssid = ttk.Entry(row2, width=16)
+        self.auto_ssid.pack(side="left")
+        self.auto_ssid.insert(0, "asus3000")
+        ttk.Label(row2, text="信道", width=6).pack(side="left")
+        self.auto_channel = ttk.Entry(row2, width=6)
+        self.auto_channel.pack(side="left")
+        self.auto_channel.insert(0, "6")
+        ttk.Button(row2, text="从仪表盘选中目标填入",
+                   command=self._auto_fill_target).pack(side="left", padx=6)
+        ttk.Button(row2, text="锁定目标", command=self._auto_lock,
+                   style="Primary.TButton").pack(side="left")
+        row3 = ttk.Frame(panel)
+        row3.pack(fill="x", pady=3)
+        ttk.Button(row3, text="一次批准（管整场）", command=self._auto_approve,
+                   style="Primary.TButton").pack(side="left")
+        ttk.Button(row3, text="开始自主", command=self._auto_start,
+                   style="Primary.TButton").pack(side="left", padx=6)
+        ttk.Button(row3, text="停止", command=self._auto_stop,
+                   style="Danger.TButton").pack(side="left")
+        self.auto_step = tk.StringVar(value="步骤：未开始")
+        ttk.Label(row3, textvariable=self.auto_step,
+                  foreground=MUTED).pack(side="left", padx=6)
+        ttk.Label(panel, text="WPS -p 永不自动；只动锁定快照内的一个目标；"
+                  "停止只停本轮，不锁 Kill Switch；跑完换目标要结束会话、"
+                  "用新码重开一场。",
+                  foreground=MUTED).pack(anchor="w")
+        self.auto_log = self._textbox(panel, height=5)
+
+    def _auto_loop(self):
+        if AUTO_LOOP_MOD is None:
+            raise RuntimeError("同目录没有 wifi_auto_loop.py。")
+        if getattr(self, "_auto_obj", None) is None:
+            dry = os.environ.get("WIFI_AUTO_DRY_RUN") == "1"
+            self._auto_obj = AUTO_LOOP_MOD.WifiAutoLoop(dry_run=dry)
+            self._auto_attach_dash()
+        return self._auto_obj
+
+    def _auto_attach_dash(self) -> None:
+        """仪表盘在场时，把它的任务队列 / 并行注册 / 范围门接给循环：
+        任务进同一个队列，一键停止连循环的链一起杀，范围多一道门。
+        仪表盘没嵌进来时循环照样跑，只是没有这两样。"""
+        loop = getattr(self, "_auto_obj", None)
+        dash = getattr(self, "_viz_dash", None)
+        if loop is None:
+            return
+        if dash is not None:
+            loop._task_sink = getattr(dash, "store", None)
+            loop._parallel = getattr(dash, "parallel", None)
+            loop._scope_check = (
+                lambda ssid, bssid: dash.scope.check(ssid=ssid,
+                                                     bssid=bssid))
+
+    def _auto_refresh_status(self) -> None:
+        try:
+            st = self._auto_loop().status()
+        except Exception:
+            return
+        tgt = st.get("target") or {}
+        self.auto_status.set(
+            f"状态：{'已登记 ' + st['serial'] if st.get('serial') else '未登记'}"
+            f"；{'已锁定 ' + str(tgt.get('bssid', '')) if tgt else '未锁定'}"
+            f"；{'已批准一次' if st.get('approved') else '未批准'}")
+        self.auto_step.set(f"步骤：{st.get('step') or '未开始'}"
+                           f"（{st.get('status') or ''}）")
+
+    def _auto_register(self) -> None:
+        try:
+            self._auto_loop().register(self.auto_serial.get(),
+                                       getpass.getuser())
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showwarning("登记失败", str(exc))
+            return
+        self._auto_refresh_status()
+        self._append(self.auto_log, "【已登记会话】")
+
+    def _auto_fill_target(self) -> None:
+        dash = getattr(self, "_viz_dash", None)
+        if dash is None:
+            messagebox.showwarning(
+                "仪表盘没嵌进来",
+                "先点进 WiFi 页签，等仪表盘嵌进来、在 AP 列表里选一个目标，"
+                "再点这个按钮；也可以直接在上面手填 BSSID / SSID / 信道。")
+            return
+        try:
+            ap = dash._selected_ap()
+        except Exception:
+            ap = None
+        if not ap:
+            messagebox.showwarning("未选目标", "先在仪表盘 AP 列表里点选一个目标。")
+            return
+        for entry, value in ((self.auto_bssid, str(ap.get("bssid", ""))),
+                             (self.auto_ssid, str(ap.get("ssid", ""))),
+                             (self.auto_channel, str(ap.get("channel", "")))):
+            entry.delete(0, "end")
+            entry.insert(0, value)
+        self._append(self.auto_log,
+                     f"【目标已填入】{ap.get('ssid', '')} {ap.get('bssid', '')} "
+                     f"CH{ap.get('channel', '')}")
+
+    def _auto_lock(self) -> None:
+        try:
+            self._auto_attach_dash()
+            snap = self._auto_loop().lock_target(
+                self.auto_bssid.get(), self.auto_ssid.get(),
+                self.auto_channel.get())
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showwarning("锁定失败", str(exc))
+            return
+        self._auto_refresh_status()
+        self._append(self.auto_log,
+                     f"【目标已锁定】快照 {snap['snapshot_hash'][:16]}…")
+
+    def _auto_approve(self) -> None:
+        try:
+            self._auto_loop().approve(getpass.getuser())
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showwarning("批准失败", str(exc))
+            return
+        self._auto_refresh_status()
+        self._append(self.auto_log, "【已批准一次：管整场】")
+
+    def _auto_start(self) -> None:
+        if (getattr(self, "_auto_thread", None) is not None
+                and self._auto_thread.is_alive()):
+            messagebox.showwarning("已在跑", "自主循环正在跑，先点停止。")
+            return
+        try:
+            loop = self._auto_loop()
+            self._auto_attach_dash()
+            self._auto_last_seq = loop.status()["log_seq"]
+            self._auto_error = ""
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showwarning("启动失败", str(exc))
+            return
+        self._append(self.auto_log, "【开始自主：诊断 -> 选方法 -> 执行 -> 报告】")
+        self._auto_thread = threading.Thread(
+            target=self._auto_run_in_thread, daemon=True)
+        self._auto_thread.start()
+        self.root.after(500, self._auto_poll)
+
+    def _auto_run_in_thread(self) -> None:
+        try:
+            self._auto_loop().run()
+        except Exception as exc:  # noqa: BLE001
+            self._auto_error = str(exc)
+
+    def _auto_poll(self) -> None:
+        try:
+            loop = self._auto_loop()
+            for rec in loop.log_records():
+                if rec.get("seq", 0) > self._auto_last_seq:
+                    self._auto_last_seq = rec["seq"]
+                    self._append(
+                        self.auto_log,
+                        f"#{rec['seq']} {rec['time'][11:19]} {rec['event']} "
+                        f"{rec.get('reason', '')}{rec.get('note', '')}")
+            self._auto_refresh_status()
+        except Exception:
+            pass
+        thread = getattr(self, "_auto_thread", None)
+        if thread is not None and thread.is_alive():
+            self.root.after(1000, self._auto_poll)
+        else:
+            if getattr(self, "_auto_error", ""):
+                self._append(self.auto_log,
+                             f"【自主循环被拒：{self._auto_error}】")
+            self._auto_refresh_status()
+
+    def _auto_stop(self) -> None:
+        try:
+            self._auto_loop().request_stop(getpass.getuser())
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showwarning("停止失败", str(exc))
+            return
+        self._append(self.auto_log, "【已点停止：先杀当前链，再在步骤之间停下】")
 
     def _on_tab_changed(self, _event=None) -> None:
         # 懒加载：第一次点进 WiFi 页签才嵌仪表盘，启动不被它拖住；

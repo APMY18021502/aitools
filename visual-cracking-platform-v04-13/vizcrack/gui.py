@@ -1078,14 +1078,31 @@ class Dashboard:
     def _refresh_ap_list(self) -> None:
         # Short display form so the list fits in 34 chars; the full
         # BSSID stays in self._ap_display_order for selection mapping.
+        # v0.4.16 fix (Kali 2026-11-30): the scan refresh used to
+        # delete(0, "end") and re-insert every AP, which wiped the
+        # user's AP selection on every scan update — the user had only
+        # the seconds between two updates to pick an AP and then a
+        # device. Preserve the selected BSSID across the rebuild.
+        sel = self._selected_ap()
+        sel_bssid = sel["bssid"] if sel else None
         self._ap_display_order = sort_aps(self.aps, "signal")
         self.ap_list.delete(0, "end")
         self.dash_ap_list.delete(0, "end")
-        for ap in self._ap_display_order:
+        restore = None
+        for idx, ap in enumerate(self._ap_display_order):
             text = (f"{ap['ssid']} …{ap['bssid'][-8:]} "
                     f"CH{ap['channel']} {ap['power']}dBm")
             self.ap_list.insert("end", text)
             self.dash_ap_list.insert("end", text)
+            if sel_bssid and ap["bssid"] == sel_bssid:
+                restore = idx
+        if restore is not None:
+            self._syncing_ap_selection = True
+            try:
+                self.ap_list.selection_set(restore)
+                self.dash_ap_list.selection_set(restore)
+            finally:
+                self._syncing_ap_selection = False
 
     def _on_dev_sort(self, col: str) -> None:
         key = {"信号dBm": "signal", "数据包数": "packets", "MAC": "mac"}.get(col)
@@ -1121,8 +1138,14 @@ class Dashboard:
         return {"mac": vals[0], "bssid": vals[4]}
 
     def _show_devices(self, bssid: str) -> None:
+        # v0.4.16 fix (Kali 2026-11-30): same wipe as the AP list —
+        # rebuilding the device tree on every scan update cleared the
+        # user's device selection too. Preserve the selected MAC.
+        sel_station = self._selected_station()
+        sel_mac = sel_station["mac"] if sel_station else None
         for row in self.dev_tree.get_children():
             self.dev_tree.delete(row)
+        restore = None
         for st in self.stations:
             if bssid and st["bssid"] != bssid:
                 continue
@@ -1130,10 +1153,14 @@ class Dashboard:
             in_scope = st["bssid"] in self.scope.bssids
             flag = "本机" if is_own else ("约定目标" if in_scope else "")
             online = "在线" if st["last_seen"] else "未知"
-            self.dev_tree.insert("", "end", values=(
+            iid = self.dev_tree.insert("", "end", values=(
                 st["mac"], _oui(st["mac"]), "", st["power"],
                 st["bssid"], st["first_seen"], st["last_seen"],
                 st["packets"], online, flag))
+            if sel_mac and st["mac"] == sel_mac:
+                restore = iid
+        if restore is not None:
+            self.dev_tree.selection_set(restore)
 
     def _on_ap_select(self, _event=None) -> None:
         # Same guard as _on_dash_ap_select: the mirror selection_set
@@ -1186,7 +1213,7 @@ class Dashboard:
         """
         if self.demo:
             return [
-                (f"{self._monitor_iface} 就绪", None, "演示（未实测）"),
+                (f"{self._monitor_iface}", None, "演示（未实测）"),
                 ("sage.policy.txt 存在", None, "演示（未实测）"),
                 ("hashcat 可用", None, "演示（未实测）"),
                 ("本地 AI 已连接", None, "演示（未实测）"),
@@ -1206,7 +1233,7 @@ class Dashboard:
         pmkid_ok, _ = pmkid_tools_present()
         ok, via = ai_bridge.check_ai_available()
         return [
-            (f"{self._monitor_iface} 就绪", wlan1mon, wlan1mon_reason),
+            (f"{self._monitor_iface}", wlan1mon, wlan1mon_reason),
             ("sage.policy.txt 存在", sage_ok, sage_path),
             ("hashcat 可用", bool(shutil.which("hashcat")), "which hashcat"),
             ("本地 AI 已连接", ok, via),
