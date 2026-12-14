@@ -1,4 +1,4 @@
-"""Network-card panel — per-interface mode / channel / state.
+"""platform-complete-v1 Network-card panel — per-interface mode / channel / state.
 
 Interfaces (verified layout on the user's host Kali):
   wlan1    RTL8812AU USB, MAC 48:8f:4c:81:c0:fe — managed, connects to
@@ -18,6 +18,7 @@ import os
 import re
 import shutil
 import subprocess
+import time
 
 INTERFACES = ("wlan1", "wlan1mon", "wlan0", "eth0")
 WLAN1_MAC = "48:8F:4C:81:C0:FE"
@@ -478,6 +479,33 @@ def _known_iface(iface: str) -> bool:
     return iface in ip
 
 
+def is_wireless(iface: str) -> bool:
+    """platform-complete-v1: wireless = has phy80211 or is in iw dev."""
+    if os.path.exists(f"/sys/class/net/{iface}/phy80211"):
+        return True
+    return iface in parse_iw_dev(_run(["iw", "dev"]))
+
+
+def is_virtual_iface(iface: str) -> bool:
+    """platform-complete-v1: virtual monitor has no device symlink;
+    a physical card left in monitor mode (PMKID) does — it must be
+    set back to managed, never `iw dev del`eted."""
+    return not os.path.exists(f"/sys/class/net/{iface}/device")
+
+
+def restore_physical_commands(iface: str) -> list[list[str]]:
+    """platform-complete-v1: physical card monitor -> managed."""
+    return [privileged(["ip", "link", "set", iface, "down"]),
+            privileged(["iw", "dev", iface, "set", "type", "managed"]),
+            privileged(["ip", "link", "set", iface, "up"])]
+
+
+def disconnect_commands(iface: str) -> list[list[str]]:
+    """platform-complete-v1: disconnect without NetworkManager
+    (managed no makes `nmcli device disconnect` refuse)."""
+    return [privileged(["iw", "dev", iface, "disconnect"])]
+
+
 def interface_status(sysfs_base: str = "/sys/class/net") -> list[dict]:
     """Live status for every interface (v0.4.11: detected, not hardcoded).
 
@@ -547,7 +575,9 @@ def switch_channel(channel: int, monitor_iface: str = "wlan1mon",
     interface goes direct: `iw dev <mon> set channel`. Verification:
     `iw dev <mon> info` must show the requested channel. Returns
     (ok, reason); on failure the caller must NOT blind-run on the
-    wrong channel.
+    wrong channel. chan-free-radio-v1: under the -1 quirk, a free
+    (unassociated) radio plus set-channel rc=0 verifies; an
+    association on another channel is disconnected to free it.
     """
     try:
         ch = int(channel)
@@ -555,16 +585,23 @@ def switch_channel(channel: int, monitor_iface: str = "wlan1mon",
         return False, f"信道无效：{channel!r}"
     if ch < 1:
         return False, f"信道无效：{ch}"
+    # platform-complete-v1: verify monitor ready before and after;
+    # rc=None (missing tool/timeout) is a failure, never a pass.
+    ready, ready_reason = wlan1mon_ready(monitor_iface)
+    if not ready:
+        return False, f"监听口未就绪：{ready_reason}"
     script = setup_wlan1mon_script()
     if script and monitor_iface == "wlan1mon":
         res = run_commands([privileged([script, str(ch)])], timeout=30)
         out = res[0]["out"] if res else ""
         if res and res[0]["rc"] == 0 and "PASS" in out:
-            return True, f"setup-wlan1mon-v2.sh {ch} PASS"
-        # Script ran but did not report PASS — verify directly.
+            ready, ready_reason = wlan1mon_ready(monitor_iface)
+            if ready:
+                return True, f"setup-wlan1mon-v2.sh {ch} PASS"
+            return False, f"换信道后监听口未就绪：{ready_reason}"
     res = run_commands([privileged(set_channel_command(monitor_iface, ch))], timeout=10)
-    if res and res[0]["rc"] not in (0, None):
-        return False, f"换信道失败：{res[0]['out']}"
+    if not res or res[0]["rc"] != 0:
+        return False, f"换信道失败：{res[0]['out'] if res else '无结果'}"
     info = parse_iw_dev_info(_run(["iw", "dev", monitor_iface, "info"]))
     if info.get("channel") == str(ch):
         return True, f"{monitor_iface} 已切到信道 {ch}（iw dev 验证）"
@@ -581,7 +618,39 @@ def switch_channel(channel: int, monitor_iface: str = "wlan1mon",
         atk_ch = parse_iw_dev(_run(["iw", "dev"])).get(attack_iface, {}).get("channel", "")
         if atk_ch == str(ch):
             return True, f"信道 {ch}（{attack_iface} 已关联在该信道，收音机已定住；监听口不报信道是 -1 怪象）"
-        return False, f"换信道未验证：iw dev 未报告目标信道（-1 怪象），且 {attack_iface} 未关联在该信道，不要盲跑"
+        # chan-free-radio-v1 (Kali 2026-12-12, task #21): requiring
+        # association on the target channel only works when a saved
+        # network sits there (asus3000 CH6); CMCC-amca moved to CH1
+        # and verification could never pass. What actually pins the
+        # radio is an association on a DIFFERENT channel. Unasso-
+        # ciated + set-channel rc=0 (checked above) means the
+        # monitor channel sticks. Associated elsewhere: disconnect
+        # the attack interface to free the radio, set the channel
+        # again, and accept only if it is no longer pinned elsewhere
+        # — never blind-run on a pinned radio. This replaces the
+        # v0.4.17 auto-connect, which pulled the radio onto the
+        # saved network's channel instead of freeing it.
+        if atk_ch in ("", "-1"):
+            return True, f"信道 {ch}（{attack_iface} 未关联，收音机自由，监听口已设到该信道；不报信道是 -1 怪象）"
+        # platform-complete-v1: iw disconnect works even when the
+        # card is managed-no; nmcli disconnect does not.
+        if True:
+            run_commands(disconnect_commands(attack_iface), timeout=10)
+            if shutil.which("nmcli") is not None:
+                _run(["nmcli", "device", "disconnect", attack_iface],
+                     timeout=10)
+            time.sleep(1)
+            res = run_commands(
+                [privileged(set_channel_command(monitor_iface, ch))],
+                timeout=10)
+            if not res or res[0]["rc"] != 0:
+                return False, f"换信道失败：{res[0]['out'] if res else '无结果'}"
+            atk_ch = parse_iw_dev(_run(["iw", "dev"])).get(attack_iface, {}).get("channel", "")
+            if atk_ch == str(ch):
+                return True, f"信道 {ch}（{attack_iface} 已关联在该信道，收音机已定住；监听口不报信道是 -1 怪象）"
+            if atk_ch in ("", "-1"):
+                return True, f"信道 {ch}（已断开 {attack_iface} 释放收音机，监听口已设到该信道；不报信道是 -1 怪象）"
+        return False, f"换信道未验证：iw dev 未报告目标信道（-1 怪象），且 {attack_iface} 仍关联在信道 {atk_ch} 把收音机定住，不要盲跑"
     return False, f"换信道失败：{monitor_iface} 当前信道 {info.get('channel')}，目标 {ch}"
 
 
@@ -621,86 +690,80 @@ def current_scan_channel(monitor_iface: str = "wlan1mon",
 
 
 def stop_interface_commands(iface: str, mode: str = "") -> list[list[str]]:
-    """Commands to stop an interface safely (v0.4.11: mode-based).
+    """platform-complete-v1: stop safely, virtual vs physical.
 
-    Monitor interface: delete the virtual interface (the managed
-    parent stays managed). Managed wireless: disconnect via nmcli
-    only (managed stays no). eth0: NOT stoppable — returns [] and
-    the GUI disables the button. Never touches the NetworkManager
-    service. Unknown names raise ValueError (as before).
-
-    v0.4.11 regression fix (Kali 2026-11-24 13:02): this machine's
-    wlan1 reports `type P2P-device` in `iw dev` (rtw88 quirk, known
-    since 2026-11-20), not `managed`. The old test `mode in
-    ("managed", "")` therefore fell through to ValueError and the
-    GUI crashed on the NIC 启动/停止 button. Any non-monitor mode
-    is a managed device as far as nmcli is concerned, so the
-    managed branch takes every mode except monitor.
+    Non-wireless interfaces are never stoppable ([]). A virtual
+    monitor interface is deleted; a PHYSICAL card in monitor mode
+    (PMKID aftermath) is set back to managed — never deleted.
+    Managed wireless: iw disconnect (works under managed-no).
     """
-    if iface == "eth0":
+    if iface == "eth0" or not is_wireless(iface):
         return []
     mode = mode or _live_mode(iface)
-    if mode == "monitor" or (not mode and iface.endswith("mon")):
+    if mode == "monitor":
+        if is_virtual_iface(iface):
+            return [privileged(["iw", "dev", iface, "del"])]
+        return restore_physical_commands(iface)
+    if not mode and iface.endswith("mon") and is_virtual_iface(iface):
         return [privileged(["iw", "dev", iface, "del"])]
-    if mode != "monitor" and _known_iface(iface):
-        return [["nmcli", "device", "disconnect", iface]]
+    if _known_iface(iface):
+        return disconnect_commands(iface)
     raise ValueError(f"未知网卡: {iface}")
 
 
 def start_interface_commands(iface: str, mode: str = "",
                              parent: str = "wlan1",
                              channel: int = 6) -> list[list[str]]:
-    """Commands to start / reconnect an interface (v0.2, v0.4.11).
-
-    Managed wireless: nmcli connect (reconnect, managed stays on).
-    Monitor interface: rebuild via the v2 setup script if present
-    and the interface is wlan1mon, else `iw dev <parent> interface
-    add <mon> type monitor` + up. eth0: NOT startable from here —
-    returns [] (display only). Unknown names raise ValueError.
-
-    channel (v0.4.14, kept in v0.4.16): the channel the rebuild
-    locks wlan1mon to — it must be the channel the user actually
-    wants, not always 6. The live scan itself hops all channels
-    since v0.4.15; the rebuild channel is only the starting one.
-
-    v0.4.11 regression fix (Kali 2026-11-24 13:02): see
-    stop_interface_commands — wlan1 reports `type P2P-device`,
-    not `managed`, so the managed branch takes every mode except
-    monitor.
-    """
-    if iface == "eth0":
-        return []
+    """platform-complete-v1: start/reconnect, parent not hardcoded
+    by caller default alone — a '<parent>mon' name derives its
+    parent when the passed parent does not match."""
+    if iface == "eth0" or not is_wireless(iface):
+        # A not-yet-created virtual monitor is not in iw dev yet;
+        # allow the '<parent>mon' shape through.
+        if not (iface.endswith("mon") and len(iface) > 3):
+            return []
     mode = mode or _live_mode(iface)
     if mode == "monitor" or (not mode and iface.endswith("mon")):
-        # v0.4.16 fix (Kali 2026-11-30): wlan1mon already exists and is
-        # UP -> skip the add, only bring it up. Re-adding an existing
-        # interface fails with rc=233 "Too many open files in system
-        # (-23)" and logs a scary error for a non-problem.
+        if not is_virtual_iface(iface) and mode == "monitor":
+            # Physical card in monitor mode: restore managed first.
+            return restore_physical_commands(iface)
         ready, _reason = wlan1mon_ready(iface)
         if ready:
             return [privileged(["ip", "link", "set", iface, "up"])]
         script = setup_wlan1mon_script()
         if script and iface == "wlan1mon":
-            # v0.4.14 (kept in v0.4.16): lock the channel the rebuild
-            # puts wlan1mon on, not always 6 — the old hardcoded "6"
-            # rebuilt wlan1mon on CH6 even after the user switched
-            # to another channel.
             return [privileged([script, str(channel)])]
-        return [privileged(["iw", "dev", parent, "interface", "add", iface, "type", "monitor"]),
+        real_parent = parent
+        if iface.endswith("mon") and iface[:-3] and \
+                not _known_iface(parent):
+            real_parent = iface[:-3]
+        return [privileged(["iw", "dev", real_parent, "interface",
+                            "add", iface, "type", "monitor"]),
                 privileged(["ip", "link", "set", iface, "up"])]
-    if mode != "monitor" and _known_iface(iface):
-        return [["nmcli", "device", "connect", iface]]
+    if _known_iface(iface):
+        return [["nmcli", "dev", "set", iface, "managed", "yes"],
+                ["nmcli", "device", "connect", iface]]
     raise ValueError(f"未知网卡: {iface}")
 
 
 def setup_wlan1mon_script() -> str:
-    """Path of the verified v2 setup script on the user's Kali, if present."""
-    candidates = [
-        os.path.expanduser("~/workspace/your_files/setup-wlan1mon-v2.sh"),
-        os.path.expanduser("~/setup-wlan1mon-v2.sh"),
-        os.path.expanduser("~/下載/setup-wlan1mon-v2.sh"),
-    ]
+    """platform-complete-v1: find setup script under the real
+    user's home even when the platform runs via sudo (SUDO_USER),
+    and require it executable."""
+    homes = []
+    sudo_user = os.environ.get("SUDO_USER", "")
+    if sudo_user and sudo_user != "root":
+        homes.append(f"/home/{sudo_user}")
+    homes.append(os.path.expanduser("~"))
+    candidates = []
+    for home in homes:
+        candidates += [
+            os.path.join(home, "setup-wlan1mon-v2.sh"),
+            os.path.join(home, "下載", "setup-wlan1mon-v2.sh"),
+            os.path.join(home, "workspace", "your_files",
+                         "setup-wlan1mon-v2.sh"),
+        ]
     for path in candidates:
-        if os.path.exists(path):
+        if os.path.isfile(path) and os.access(path, os.X_OK):
             return path
     return ""

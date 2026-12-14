@@ -335,6 +335,20 @@ class WifiIntegration:
                          actor=self._session["actor"])
         return self._session
 
+    def set_exam_mode(self, actor: str = "") -> dict:
+        """考试模式会话：没有注册码序号（2026-12-01 用户定：考试时
+        审检暂停，点开始即执行）。快照哈希仍按核心同一套算法算，
+        只是 serial 用 "exam-mode" 这个标记参与计算——快照仍绑定
+        目标、仍不可改；动作校验其余照常（急停 -> 会话 -> 快照 ->
+        目标在快照内）。审计记录里 serial 如实写 "exam-mode"，
+        绝不编一个真序号冒充。"""
+        self._session = {"serial": "exam-mode",
+                         "actor": actor or "operator",
+                         "approved_at": now_iso(), "mode": "exam"}
+        self._append_log("session_approved", serial="exam-mode",
+                         actor=self._session["actor"], mode="exam")
+        return self._session
+
     def session_status(self) -> dict:
         if self._manager is not None:
             try:
@@ -569,12 +583,19 @@ def cmd_selftest() -> int:
         base = Path(td)
         data = base / "platform-data"
         # 把 Kill Switch 模块复制进临时目录，覆盖自检里的急停检查。
-        shutil.copy(HERE.parent / "p0-kill-switch" / "p0_kill_switch.py",
-                    base / "p0_kill_switch.py")
+        # 找两处：平铺目录（Kali，HERE 下）与工作区子目录。
+        # 只写子目录路径时 Kali 上崩（/media/data 下没有
+        # p0-kill-switch/），2026-12-02 现形。
+        ks_src = HERE / "p0_kill_switch.py"
+        if not ks_src.exists():
+            ks_src = HERE.parent / "p0-kill-switch" / "p0_kill_switch.py"
+        shutil.copy(ks_src, base / "p0_kill_switch.py")
 
-        # 1) 平台不在场：默认路径在 VM 里不存在，如实报缺，启动拒绝。
+        # 1) 平台不在场：用显式的不存在路径，不能靠默认路径——
+        # Kali 上本地副本在场，默认路径能找到真平台，2026-12-02
+        # 现形：三项失败，且 launch_viz 真把平台打开了。
         wifi = WifiIntegration(data, module_dirs=(base,))
-        found = wifi.find_platform()
+        found = wifi.find_platform(base / "no-such-platform")
         check("默认平台路径不在本机，如实报未找到", not found["found"])
         check("缺 main.py 与 vizcrack/ 两项都点名",
               set(found["missing"]) == {"main.py", "vizcrack/"})
@@ -755,6 +776,44 @@ def cmd_selftest() -> int:
                 os.environ.pop("VIZ_PLATFORM_DIR", None)
             else:
                 os.environ["VIZ_PLATFORM_DIR"] = old_env
+
+        # 10) 考试模式：不用注册码序号也能锁定与校验；快照哈希
+        # 仍按同一套算法（serial 用 "exam-mode" 标记参与计算）；
+        # 急停锁定在考试模式下一样全拒。
+        wifi_ex = WifiIntegration(base / "platform-data-exam",
+                                  module_dirs=(base,))
+        wifi_ex.set_exam_mode("tester")
+        snap_ex = wifi_ex.lock_target("60:CF:84:66:DE:1D", "asus3000", 6)
+        check("考试模式不用序号也能锁定，快照哈希 64 位",
+              len(snap_ex["snapshot_hash"]) == 64
+              and snap_ex["serial"] == "exam-mode")
+        check("考试模式快照哈希与核心算法一致（serial 为 exam-mode）",
+              snap_ex["snapshot_hash"] == _snapshot_hash(
+                  "exam-mode",
+                  [{"bssid": "60:CF:84:66:DE:1D", "ssid": "asus3000",
+                    "channel": 6}]))
+        ok, _ = wifi_ex.check_chain("wps", "60:CF:84:66:DE:1D")
+        check("考试模式快照内 wps 允许", ok)
+        ok, reason = wifi_ex.check_chain("wps", "60:CF:84:66:DE:77")
+        check("考试模式快照外目标一样拒绝", not ok and "不在锁定快照内" in reason)
+        check("考试模式锁定记录 serial 如实写 exam-mode，不编真序号",
+              any(r.get("event") == "lock"
+                  and r.get("serial") == "exam-mode"
+                  for r in wifi_ex.log_records()))
+        ks_mod.KillSwitch(base / "platform-data-exam").trigger(
+            "演练急停", "tester")
+        wifi_ex2 = WifiIntegration(base / "platform-data-exam",
+                                   module_dirs=(base,))
+        wifi_ex2.set_exam_mode("tester")
+        try:
+            wifi_ex2.lock_target("60:CF:84:66:DE:AA", "x", 6)
+            check("急停锁定时考试模式锁定一样被拒", False)
+        except WifiIntegrationError:
+            check("急停锁定时考试模式锁定一样被拒", True)
+        ok, _ = wifi_ex2.check_chain("wps", "60:CF:84:66:DE:1D")
+        check("急停锁定时考试模式动作校验一样被拒", not ok)
+        ks_mod.KillSwitch(base / "platform-data-exam").release(
+            "演练结束", "tester")
 
     failed = [n for n, ok in checks if not ok]
     print(f"自检：{len(checks) - len(failed)}/{len(checks)} 通过。")

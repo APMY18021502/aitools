@@ -62,6 +62,11 @@ DEFAULT_TIMEOUT = 120
 
 # 模型可以提议的动作（与 wifi_integration.ALLOWED_ACTIONS 一致）。
 ALLOWED_ACTIONS = ("scan", "wps", "handshake", "hashcat", "pmkid", "report")
+# 选方法时模型可挑的方法：上面的动作 + 三个 hashcat 子方法。
+# propose_tool 的动作仍只用 ALLOWED_ACTIONS；room_mask / date_mask /
+# rules 是 hashcat 的子方法，走 WiFi 动作校验时按 hashcat 算
+# （见 wifi_auto_loop.execute 里 _check_chain 的映射）。
+SELECT_METHODS = ALLOWED_ACTIONS + ("room_mask", "date_mask", "rules")
 # 报告必填字段（与 p0_report.REQUIRED_FINDING_FIELDS 一致）。
 REQUIRED_FINDING_FIELDS = (
     "title", "severity", "cvss", "cwe", "assets", "status",
@@ -108,10 +113,15 @@ def _sanitize(text: str, limit: int = 200) -> str:
 
 
 def _load_module(name: str, filename: str, extra_dirs: tuple[Path, ...] = ()):
-    candidates = [HERE / filename]
+    # extra_dirs 优先：自检把假模块放在临时目录里，生产目录
+    # （HERE）里有真模块时不能让真模块抢赢假模块。生产上
+    # extra_dirs 为空，顺序不变。2026-12-01 wifi_auto_loop
+    # 同款毛病：Kali 上真模块抢赢假模块，自检两项失败。
+    candidates: list[Path] = []
     for d in extra_dirs:
         d = Path(d)
         candidates.append(d / filename if d.is_dir() else d)
+    candidates.append(HERE / filename)
     candidates += [HERE.parent / "methodology-ptes" / filename,
                    HERE.parent / "methodology-attack" / filename,
                    HERE.parent / "methodology-owasp" / filename,
@@ -426,25 +436,44 @@ class AICalling:
                 "note": "模型不可用（" + res["error"] + "），这是规则兜底。"}
 
     # -- 选方法 -------------------------------------------------------------------
-    def select_method(self, target: str) -> dict:
+    def select_method(self, target: str, *, room: str = "",
+                      date_hint: str = "") -> dict:
         """知识库先行选方法：返回知识库命中 + 模型选的方法与理由。
 
         目标只写类型或标识（如 asus3000、WPS、SQL注入），不写口令。
+        room 是目标寝室门牌号（已知才传），date_hint 是日期线索
+        （如 2000-2009 或 2023）；有门牌号优先 room_mask，有日期
+        线索优先 date_mask，有 WPS 信号优先 wps——这是提示给模型
+        的优先顺序，模型仍在允许列表里选，不编方法。
         知识库无命中就明说；模型不可用就不选方法，不编。"""
         target = (target or "").strip()
         if not target:
             raise AICallingError("选方法要先写目标类型或标识。")
+        room = (room or "").strip()
+        date_hint = (date_hint or "").strip()
         hits = self.kb_search(target)
         real_hits = [h for h in hits
                      if h["kind"] in ("stage", "tactic", "category", "doc")]
         kb_text = "\n".join(
             f"- [{h['kb']}] {h['title']}（{h['ref']}）：{h['snippet']}"
             for h in real_hits[:8]) or "知识库无命中。"
+        facts = []
+        if room:
+            facts.append(f"门牌号 {room}（目标寝室号，已知，可用于 room_mask："
+                         "字母 + 门牌号，字母未知、数字已知）。")
+        if date_hint:
+            facts.append(f"日期线索 {date_hint}（可用于 date_mask："
+                         "字母 + 显式日期表，不用 ?d×6）。")
+        facts_text = "\n".join(facts) if facts else "暂无目标补充信息。"
         prompt = ("你是本地安全运营平台的 AI，只根据下面知识库内容"
                   "选方法，不编造知识库里没有的方法。目标：" + target +
+                  "\n已知事实：\n" + facts_text +
                   "\n知识库命中：\n" + kb_text +
                   "\n请给三行：第一行选的方法（只从 scan / wps / "
-                  "handshake / hashcat / pmkid / report 里选一个）；"
+                  "handshake / hashcat / pmkid / report / room_mask / "
+                  "date_mask / rules 里选一个；优先顺序：有门牌号时"
+                  "优先 room_mask，有日期线索时优先 date_mask，有 WPS "
+                  "信号时优先 wps，都没有时按知识库选）；"
                   "第二行理由（一句话，引用上面命中的编号）；"
                   "第三行它属于 PTES 哪个阶段。")
         res = self.call_local_model(prompt)
@@ -460,7 +489,7 @@ class AICalling:
                             + "），方法没选，不编。"}
         method = ""
         for line in res["text"].splitlines():
-            for cand in ALLOWED_ACTIONS:
+            for cand in SELECT_METHODS:
                 if cand in line.lower():
                     method = cand
                     break
@@ -581,9 +610,14 @@ def cmd_selftest() -> int:
 
     failures: list[str] = []
 
+    passed = 0
+
     def check(name: str, cond: bool, detail: str = "") -> None:
+        nonlocal passed
         print(f"{'PASS' if cond else 'FAIL'}  {name}  {detail}")
-        if not cond:
+        if cond:
+            passed += 1
+        else:
             failures.append(name)
 
     import tempfile
@@ -663,6 +697,12 @@ def cmd_selftest() -> int:
             elif "诊断" in seen["prompt"] or "状态" in seen["prompt"]:
                 answer = ("诊断：已发现 2 个 AP。\n下一步：锁定目标。\n"
                           "PTES 阶段：威胁建模")
+            elif re.search(r"门牌号 \d", seen["prompt"]):
+                answer = ("room_mask\n理由：门牌号已知，字母 + 门牌号最先试。"
+                          "\nPTES 阶段：利用")
+            elif re.search(r"日期线索 \d", seen["prompt"]):
+                answer = ("date_mask\n理由：日期线索已知，字母 + 显式日期表。"
+                          "\nPTES 阶段：利用")
             payload = {"model": body.get("model"), "message": {
                 "role": "assistant", "content": answer,
                 "tool_calls": ([{"function": {"name": "scan_targets",
@@ -700,10 +740,24 @@ def cmd_selftest() -> int:
     s = ai2.select_method("asus3000 WPS")
     check("选方法有知识库命中", len(s["kb_hits"]) == 3)
     check("选方法模型选了 scan", s["method"] == "scan")
+    check("新方法在选方法允许列表里",
+          all(m in SELECT_METHODS
+              for m in ("room_mask", "date_mask", "rules")))
+    check("提议动作列表不动（room_mask 等不是提议动作）",
+          "room_mask" not in ALLOWED_ACTIONS
+          and "date_mask" not in ALLOWED_ACTIONS)
+    s_room = ai2.select_method("asus3000 WPS", room="1401")
+    check("有门牌号时模型优先 room_mask", s_room["method"] == "room_mask")
+    check("选方法提示里写了门牌号事实",
+          "门牌号 1401" in seen.get("prompt", ""))
+    s_date = ai2.select_method("asus3000 WPS", date_hint="2000-2009")
+    check("有日期线索时模型优先 date_mask", s_date["method"] == "date_mask")
+    check("选方法提示里写了日期线索",
+          "日期线索 2000-2009" in seen.get("prompt", ""))
     s2 = ai2.select_method("不存在的东西xyz")
     check("知识库无命中时明说", s2["kb_hits"] == [])
     check("知识库无命中模型仍可按允许列表选",
-          s2["method"] in ALLOWED_ACTIONS or s2["method"] is None)
+          s2["method"] in SELECT_METHODS or s2["method"] is None)
     # 5. 写报告：只取已确认且字段全的。
     good = {k: "x" for k in REQUIRED_FINDING_FIELDS}
     good.update({"finding_id": "F-001", "title": "WPS 弱点",
@@ -747,7 +801,7 @@ def cmd_selftest() -> int:
           all(len(r.get("prompt_summary", "")) <= 200
               for r in ai2.log_records()))
     server.shutdown()
-    print(f"\n自检：{len(failures)} 个失败（共 26 项）")
+    print(f"\n自检：{len(failures)} 个失败（共 {passed + len(failures)} 项）")
     return 1 if failures else 0
 
 

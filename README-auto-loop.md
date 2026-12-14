@@ -1,46 +1,52 @@
-# WiFi AI 自主循环：人只选目标、批一次，机器跑全程
+# Web 文件上传检测（web_upload.py）
 
-## 人做的事（两件）
+Web 部分第三项，顺序 SQL 注入 / XSS / 文件上传。只做文件上传，
+前两项不在本模块。
 
-1. **选定目标**：WiFi 页签顶部的“AI 自主”面板里，点“从仪表盘选中目标填入”（先在仪表盘 AP 列表里点一个 AP），或手填 BSSID / SSID / 信道，再点“锁定目标”。
-2. **批准一次**：点“一次批准（管整场）”。批完整场，机器自己跑：AI 诊断 → AI 选方法 → WPS Pixie → 握手 + hashcat → PMKID → 报告草稿。
+## 做什么
 
-顺序不能反：先登记会话（注册码序号），再锁定目标，再批准，再点“开始自主”。
+- `WebUpload.lock_target(url, param)`：锁定一个上传接口（URL + 参数名），
+  生成不可变快照，快照哈希算法与共用核心完全相同（SHA-256）。
+- `WebUpload.file_upload_scan(url, param)`：对已锁定的接口 POST 一个
+  无害的 `.txt` 探针（内容 `web-upload-probe-<随机 hex>`，文件名
+  `probe-<hex>.txt`，MIME `text/plain`），看服务器接不接受。
+  返回 `{vulnerable, evidence, method, reason}`，证据最多 120 字，
+  不含响应全文。
+- 范围门、Kill Switch、审计哈希链、考试模式自动重建，与 WiFi 接入层
+  同一套规则：急停锁定就拒绝；没登记会话就拒绝；目标不在快照内就
+  拒绝；考试模式重启后全新对象不登记也能检测（2026-12-03 #65 的教训）。
 
-## 机器做的事
+## 不做什么
 
-- **诊断**：真问本地模型（Ollama local）。模型不在时用规则兜底，来源标明“规则兜底”，照样给下一步。
-- **选方法**：知识库先行（PTES / ATT&CK / OWASP），模型在 scan / wps / handshake / hashcat / pmkid / report 里选一个；选中的方法决定先试哪条链。模型不可用或选的方法不在攻击方法里，就走固定顺序 WPS → 握手 → PMKID，并记一笔，不编方法。
-- **执行**：每条链执行前都重过一次动作校验（急停 → 会话 → 快照 → 目标在快照内）。换信道先验证，不过不盲跑。WPS Pixie 先（快，不用 PIN），失败换握手 + hashcat，再失败换 PMKID；一条失败不停整个循环，破解了就停。
-- **报告**：只取已确认发现写草稿；CVSS / CWE 写明“待人工评定”，正式报告前须人工评定，绝不编一个向量冒充。
+- 不传任何可执行/脚本扩展名（.php .jsp .asp .aspx .sh .exe .py .js
+  .html .htm .phtml .cgi .war 等），不传任何含脚本/命令标记的内容，
+  不用 text/plain 以外的 MIME。
+- 绝不取回上传后的文件来执行：服务器回的地址只记一个截断后的位置
+  字符串，不 GET、不打开、不下载。
+- 不覆盖、不删除服务器上任何文件，不测存储型利用，不取数据。
 
-## 硬门（绕不过去）
+## 自检
 
-- Kill Switch 锁定时全停；没有登记序号全停；没有一次批准全停；目标不在锁定快照内全停。
-- WPS -p **永不自动**：要已知 PIN，只能人输，本循环没有 PIN 入口。
-- 红灯动作（删除数据、拒绝服务、写生产数据库、留持久化后门、范围外目标）在立项处就拒绝，逐项批准也不行。
-- 只动锁定快照内的**一个**目标；换目标要结束会话、用新码重开一场（快照不可改）。
+```
+python3 web_upload.py selftest
+```
 
-## 怎么停
+只用本机假 HTTP 服务器，不上网。20/20 通过。
 
-点“停止”：先杀当前链的子进程（与仪表盘一键停止同一套杀法），再在步骤之间停下。**停止不锁 Kill Switch**——急停是另一回事，另有 Kill Switch 页签。停止后本轮作废。
+未覆盖：真实 Web 靶场；真实共用核心 SessionManager 的 login/消费流程。
 
-## 不自主的东西（诚实说明）
+## 安装（Kali）
 
-- PIN 输入、范围外目标、报告发给客户，都不自动。
-- 一轮只跑一个目标；多目标、7x24 无人值守、MCP 不在本版。
-- 真机执行还没验过：本版在 VM 里只用假链自检过（41/41），第一次真跑请在真机上对 asus3000 走一遍，看日志。
+附件先下到 `~/下載`，再跑：
 
-## 文件与日志
+```
+bash /media/data/aitools/install-update.sh web_upload.py top "web-upload-v1"
+```
 
-- `wifi_auto_loop.py`：循环本身（标准库 + 同目录模块 + 平台副本的链）。
-- `career-platform-gui.py`：WiFi 页签顶部的“AI 自主”面板。
-- 日志：`platform-data/wifi_auto_loop_log.jsonl`（哈希链）；状态：`platform-data/wifi_auto_loop_state.json`；每条尝试的证据：`platform-data/evidence/WIFI-AUTO-<轮次>-<方法>.log`（已过红线，无 PIN/PSK）。
-- 演练模式：`WIFI_AUTO_DRY_RUN=1 python3 career-platform-gui.py`，只记计划与校验，不起子进程（只供测试用）。
+验一下，应是 2：
 
-## 第一次真机试跑
+```
+grep -c "web-upload-v1" /media/data/aitools/web_upload.py
+```
 
-1. 平台已嵌好仪表盘，wlan1mon 就绪，Kill Switch 未锁定。
-2. 登记序号 → 填入 asus3000 → 锁定目标 → 一次批准 → 开始自主。
-3. 看面板日志走到哪一步；WPS 在 asus3000 上大概率不成（Pixie 早死了），循环会自己换握手链。
-4. 跑完看报告草稿，CVSS/CWE 记得人工评定再进正式报告。
+本文件只放顶层，vizcrack 嵌套安装不适用。

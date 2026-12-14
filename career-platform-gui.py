@@ -13,10 +13,12 @@
                 单一弱信号只告警；D-004 必须人批准；Kill Switch 锁定时全停）
   报告          P0 已跑通：十节报告，只取已确认发现，附交付前检查单
   WiFi 安全实验 v0.4.13 仪表盘直接嵌进本窗口（viz_embed.py，懒加载，
-                第一次点进页签才嵌）；v0.4.13 已复制到职业平台目录内
+                第一次选 WiFi 版块才嵌）；v0.4.13 已复制到职业平台目录内
                 （/media/data/aitools/visual-cracking-platform-v04-13），
                 单平台，不分两个；链本身在那个本地副本里，不在本界面重做；
                 嵌不进去时走启动兜底；关窗口前先停仪表盘的扫描子进程
+  Web 安全检测  左边栏独立版块（不在 WiFi 里）：SQL 注入 / XSS /
+                文件上传，只做检测；锁定目标后才检测（web-sidebar-v1）
   知识库        PTES 七阶段骨架 + ATT&CK 企业域 15 战术骨架 +
                 OWASP WSTG v4.2 12 测试类别骨架已入库；
                 全文、逐项条目、ASVS、移动域不在本版里
@@ -25,7 +27,7 @@
                 结果须回填证据位置）；本地 AI 真调起来了
                 （ai_calling.py：Ollama 模型 local，诊断 / 知识库
                 先行选方法 / 写报告草稿，工具只提议不执行）
-  AI 自主（WiFi 页签顶部） 人只选目标、批一次，机器自己跑
+  AI 自主（WiFi 版块顶部） 人只选目标、批一次，机器自己跑
                 诊断 -> 选方法 -> WPS / 握手 / PMKID -> 报告草稿
                 （wifi_auto_loop.py；WPS -p 永不自动；只动锁定
                 快照内的一个目标；一键停止只停本轮，不锁急停）
@@ -45,8 +47,8 @@ tool_library.py）、WiFi 薄接入模块（wifi_integration.py、viz_embed.py�
 （ai_calling.py）同一个目录里（/media/data/aitools），再跑：
   python3 career-platform-gui.py
 在 Ubuntu 上用 /usr/bin/python3 跑，Kali 上用 python3 跑。
-依赖：Python 3 标准库 tkinter；P0 模块缺失时对应页签显示缺文件，
-不影响其他页签。
+依赖：Python 3 标准库 tkinter；P0 模块缺失时对应版块显示缺文件，
+不影响其他版块。
 """
 
 from __future__ import annotations
@@ -105,6 +107,8 @@ WIFI_MOD = load_module("wifi_integration", "wifi_integration.py")
 VIZ_EMBED_MOD = load_module("viz_embed", "viz_embed.py")
 AI_MOD = load_module("ai_calling", "ai_calling.py")
 AUTO_LOOP_MOD = load_module("wifi_auto_loop", "wifi_auto_loop.py")
+EXAM_MOD = load_module("exam_mode", "exam_mode.py")
+PRIV_MOD = load_module("privilege", "privilege.py")
 
 
 def audit_counts():
@@ -144,11 +148,29 @@ class Shell:
         header.pack(fill="x", padx=12, pady=(10, 0))
         ttk.Label(header, text="职业平台 · 本地 AI 安全运营平台",
                   font=("TkDefaultFont", 14, "bold")).pack(side="left")
+        # 当前模式常驻顶栏：考试模式一眼能看见，绝不在哪个版块里
+        # 藏着。职业=全门（绿），考试=审检暂停（琥珀）。
+        self.mode_var = tk.StringVar(value="模式：未知")
+        self.mode_label = ttk.Label(header, textvariable=self.mode_var,
+                                    font=("TkDefaultFont", 11, "bold"),
+                                    foreground=RED)
+        self.mode_label.pack(side="right", padx=(0, 8))
         ttk.Label(header, text="仅限于校内实验教学",
                   foreground=AMBER).pack(side="right")
 
-        self.notebook = ttk.Notebook(root)
-        self.notebook.pack(fill="both", expand=True, padx=12, pady=10)
+        # 主体：左侧边栏导航 + 右侧内容区（2026-12-02：顶栏
+        # Notebook 改侧边栏；11 个版块不变，只换导航容器）。
+        body = ttk.Frame(root)
+        body.pack(fill="both", expand=True, padx=12, pady=10)
+        sidebar = tk.Frame(body, bg=CARD, width=200)
+        sidebar.pack(side="left", fill="y")
+        sidebar.pack_propagate(False)
+        self._content = ttk.Frame(body)
+        self._content.pack(side="left", fill="both", expand=True)
+        self._sections: dict[str, ttk.Frame] = {}
+        self._nav_buttons: dict[str, tk.Button] = {}
+        self._current_section: str | None = None
+        self._build_sidebar(sidebar)
         self._build_dashboard()
         self._build_core()
         self._build_kill_switch()
@@ -157,12 +179,127 @@ class Shell:
         self._build_defense_loop()
         self._build_report()
         self._build_wifi()
+        self._build_web()
         self._build_kb()
         self._build_attack()
         self._build_audit_tab()
-        self.notebook.bind("<<NotebookTabChanged>>", self._on_tab_changed)
+        self._select_section("仪表盘")
         ttk.Label(root, text="人做决定、机器干活、人只审检。",
                   foreground=GREEN).pack(fill="x", padx=12, pady=(0, 10))
+        self._refresh_mode_ui()
+
+    # -- 左侧边栏导航 --------------------------------------------------------
+    def _build_sidebar(self, parent) -> None:
+        """左侧边栏：分组导航（工作台 / 安全作业 / 能力中心），
+        选中项高亮。只做导航，不动任何版块内容。"""
+        groups = [
+            ("工作台", ["仪表盘"]),
+            ("安全作业", ["审检与注册", "Kill Switch", "误报队列",
+                        "防守白名单", "防守", "报告", "WiFi 安全实验",
+                        "Web 安全检测"]),
+            ("能力中心", ["知识库", "AI 调用", "底账"]),
+        ]
+        for gname, items in groups:
+            tk.Label(parent, text=gname, bg=CARD, fg=MUTED,
+                     font=("TkDefaultFont", 9, "bold"),
+                     anchor="w").pack(fill="x", padx=10, pady=(12, 4))
+            for name in items:
+                btn = tk.Button(parent, text=name, bg=CARD, fg=TEXT,
+                                activebackground=BORDER,
+                                activeforeground=TEXT,
+                                relief="flat", anchor="w", padx=14, pady=4,
+                                font=("TkDefaultFont", 11),
+                                command=lambda n=name: self._select_section(n))
+                btn.pack(fill="x", padx=6, pady=1)
+                self._nav_buttons[name] = btn
+
+    def _new_section(self, name: str) -> ttk.Frame:
+        """新建一个版块的内容框：放在右侧内容区里，登记后由
+        _select_section 决定显隐。只建框不显示，首个版块由
+        __init__ 末尾的 _select_section("仪表盘") 显示。"""
+        frame = ttk.Frame(self._content)
+        self._sections[name] = frame
+        return frame
+
+    def _select_section(self, name: str) -> None:
+        """切版块：藏当前、显选中、高亮侧边栏、跑版块切换逻辑
+        （WiFi 第一次选中时懒加载嵌仪表盘）。"""
+        if name == self._current_section:
+            return
+        if self._current_section is not None:
+            cur = self._sections.get(self._current_section)
+            if cur is not None:
+                cur.pack_forget()
+        frame = self._sections.get(name)
+        if frame is None:
+            return
+        frame.pack(fill="both", expand=True)
+        self._current_section = name
+        for item, btn in self._nav_buttons.items():
+            if item == name:
+                btn.configure(bg=BLUE, fg="white",
+                              activebackground=BLUE_DARK)
+            else:
+                btn.configure(bg=CARD, fg=TEXT,
+                              activebackground=BORDER)
+        self._on_section_changed(name)
+
+    # -- 考试模式开关 --------------------------------------------------------
+    def _exam_mode(self) -> str:
+        """当前模式：exam / professional。exam_mode.py 不在场时
+        回空串，界面按未知显示，循环按全门处理。"""
+        if EXAM_MOD is None:
+            return ""
+        try:
+            return EXAM_MOD.get_mode(data_dir=HERE / "platform-data")
+        except Exception:
+            return ""
+
+    def _refresh_mode_label(self) -> None:
+        mode = self._exam_mode()
+        if mode == "exam":
+            self.mode_var.set("模式：考试（审检暂停）")
+            self.mode_label.configure(foreground=AMBER)
+        elif mode == "professional":
+            self.mode_var.set("模式：职业（全门）")
+            self.mode_label.configure(foreground=GREEN)
+        else:
+            self.mode_var.set("模式：未知（缺 exam_mode.py）")
+            self.mode_label.configure(foreground=RED)
+
+    def _refresh_mode_ui(self) -> None:
+        """模式变了之后全界面同步：顶栏常驻标签、审检版块的
+        当前模式行、AI 自主面板的登记/批准按钮状态。"""
+        self._refresh_mode_label()
+        mode = self._exam_mode()
+        if hasattr(self, "core_mode_var"):
+            if mode == "exam":
+                self.core_mode_var.set("当前模式：考试（审检暂停）")
+            elif mode == "professional":
+                self.core_mode_var.set("当前模式：职业（全门）")
+            else:
+                self.core_mode_var.set("当前模式：未知（缺 exam_mode.py）")
+        self._apply_mode_to_auto_panel()
+
+    def _apply_mode_to_auto_panel(self) -> None:
+        """考试模式：登记会话、一次批准两个按钮变灰（不用点了）；
+        职业模式：恢复可用。面板的说明行也跟着换。"""
+        if not hasattr(self, "_auto_register_btn"):
+            return
+        exam = self._exam_mode() == "exam"
+        state = "disabled" if exam else "normal"
+        self._auto_register_btn.configure(state=state)
+        self._auto_approve_btn.configure(state=state)
+        self.auto_serial.configure(state=state)
+        if hasattr(self, "auto_mode_note"):
+            self.auto_mode_note.configure(
+                text="考试模式：不用登记注册码、不用一次批准——"
+                     "选目标、点开始即批准；Kill Switch、快照锁定、"
+                     "审计照常。"
+                if exam else
+                "WPS -p 永不自动；只动锁定快照内的一个目标；"
+                "停止只停本轮，不锁 Kill Switch；跑完换目标要结束会话、"
+                "用新码重开一场。")
 
     def _apply_career_style(self, style: ttk.Style) -> None:
         """职业平台自己的 ttk 样式（TFrame/TLabel/TButton/页签/输入框）。
@@ -247,8 +384,7 @@ class Shell:
         return box
 
     def _build_stub(self, title: str, badge: str, body: str):
-        tab = ttk.Frame(self.notebook)
-        self.notebook.add(tab, text=title)
+        tab = self._new_section(title)
         self._stub_body(tab, badge, body)
 
     def _textbox(self, parent, height: int = 8) -> tk.Text:
@@ -273,12 +409,12 @@ class Shell:
         return entry
 
     def _scrollable(self, page) -> ttk.Frame:
-        """把一个页签包进可纵向滚动的容器：Canvas + 纵向滚动条。
+        """把一个版块包进可纵向滚动的容器：Canvas + 纵向滚动条。
 
-        页签内容比窗口高时（AI 调用页签），滚轮 / 拖滚动条可
+        版块内容比窗口高时（AI 调用版块），滚轮 / 拖滚动条可
         翻到下面的面板。只改容器，不动里面的面板逻辑与样式。
-        滚轮只在指针落在该页签内容上时才滚这个 Canvas，
-        不影响其他页签和小文本框自己的滚动。
+        滚轮只在指针落在该版块内容上时才滚这个 Canvas，
+        不影响其他版块和小文本框自己的滚动。
         """
         bar = ttk.Scrollbar(page, orient="vertical")
         bar.pack(side="right", fill="y")
@@ -321,8 +457,7 @@ class Shell:
 
     # -- 仪表盘 --------------------------------------------------------------
     def _build_dashboard(self) -> None:
-        tab = ttk.Frame(self.notebook)
-        self.notebook.add(tab, text="仪表盘")
+        tab = self._new_section("仪表盘")
         total, counts, chain_ok = audit_counts()
         row = ttk.Frame(tab)
         row.pack(fill="x", padx=6, pady=6)
@@ -353,8 +488,7 @@ class Shell:
 
     # -- 审检与注册 ----------------------------------------------------------
     def _build_core(self) -> None:
-        tab = ttk.Frame(self.notebook)
-        self.notebook.add(tab, text="审检与注册")
+        tab = self._new_section("审检与注册")
         ttk.Label(tab, text="共用核心，已跑通",
                   foreground=GREEN).pack(anchor="w", padx=12, pady=(10, 0))
         box = self._textbox(tab, height=10)
@@ -370,6 +504,75 @@ class Shell:
         ttk.Button(tab, text="打开审检与注册界面",
                    command=self.open_core_gui,
                    style="Primary.TButton").pack(anchor="w", padx=12, pady=6)
+        # -- 考试模式开关：只暂停注册码登记与管理员口令，其余照常。
+        ttk.Label(tab, text="考试模式开关", foreground=GREEN).pack(
+            anchor="w", padx=12, pady=(10, 0))
+        ttk.Label(tab, text="考试模式只暂停两道门：注册码登记、"
+                  "管理员口令（一次批准）。点开始即批准，人只剩"
+                  "选目标 + 点开始。\n其余照常，一样不少：Kill Switch、"
+                  "目标锁定快照、审计底账、红灯拒绝、WPS -p 永不自动。"
+                  "切回职业模式立即恢复全门。切换本身也记进底账。",
+                  foreground=MUTED, wraplength=900,
+                  justify="left").pack(anchor="w", padx=12)
+        self.core_mode_var = tk.StringVar(value="当前模式：未知")
+        ttk.Label(tab, textvariable=self.core_mode_var,
+                  foreground=AMBER).pack(anchor="w", padx=12)
+        row = ttk.Frame(tab)
+        row.pack(fill="x", padx=12, pady=6)
+        ttk.Button(row, text="切到考试模式",
+                   command=self._switch_to_exam,
+                   style="Primary.TButton").pack(side="left")
+        ttk.Button(row, text="切回职业模式",
+                   command=self._switch_to_professional).pack(
+                       side="left", padx=6)
+
+    def _switch_to_exam(self) -> None:
+        """切到考试模式：先弹确认框，说清暂停什么、留下什么。"""
+        if EXAM_MOD is None:
+            messagebox.showwarning("缺文件",
+                                   "同目录没有 exam_mode.py，"
+                                   "先下载那个文件再切换。")
+            return
+        if not messagebox.askyesno(
+                "切到考试模式",
+                "切到考试模式后暂停两道门：\n"
+                "· 注册码登记（不用发码、不用登记序号）\n"
+                "· 管理员口令 / 一次批准（选目标、点开始即批准）\n\n"
+                "以下照常，一样不少：\n"
+                "· Kill Switch（锁定时全停）\n"
+                "· 目标锁定快照（只动快照内的一个目标）\n"
+                "· 审计底账（这次切换本身也记进底账）\n"
+                "· 红灯拒绝、WPS -p 永不自动\n\n"
+                "确定切到考试模式吗？"):
+            return
+        try:
+            EXAM_MOD.set_mode("exam", data_dir=HERE / "platform-data",
+                              actor=getpass.getuser())
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showwarning("切换失败", str(exc))
+            return
+        self._refresh_mode_ui()
+        messagebox.showinfo("已切到考试模式",
+                            "审检暂停：选目标、点开始即批准。\n"
+                            "切回职业模式立即恢复全门。")
+
+    def _switch_to_professional(self) -> None:
+        """切回职业模式：立即恢复全门，不用确认。"""
+        if EXAM_MOD is None:
+            messagebox.showwarning("缺文件",
+                                   "同目录没有 exam_mode.py，"
+                                   "先下载那个文件再切换。")
+            return
+        try:
+            EXAM_MOD.set_mode("professional",
+                              data_dir=HERE / "platform-data",
+                              actor=getpass.getuser())
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showwarning("切换失败", str(exc))
+            return
+        self._refresh_mode_ui()
+        messagebox.showinfo("已切回职业模式",
+                            "全门已恢复：注册码登记、管理员口令都要。")
 
     def open_core_gui(self) -> None:
         path = HERE / "shared-core-gui.py"
@@ -390,8 +593,7 @@ class Shell:
         return KS_MOD.KillSwitch()
 
     def _build_kill_switch(self) -> None:
-        tab = ttk.Frame(self.notebook)
-        self.notebook.add(tab, text="Kill Switch")
+        tab = self._new_section("Kill Switch")
         self.ks_status = tk.StringVar(value="状态：未知")
         ttk.Label(tab, textvariable=self.ks_status,
                   foreground=RED).pack(anchor="w", padx=12, pady=(10, 0))
@@ -461,8 +663,7 @@ class Shell:
         return QUEUE_MOD.FalsePositiveQueue()
 
     def _build_queue(self) -> None:
-        tab = ttk.Frame(self.notebook)
-        self.notebook.add(tab, text="误报队列")
+        tab = self._new_section("误报队列")
         self.q_title = self._row(tab, "标题")
         self.q_source = self._row(tab, "来源（工具+版本）")
         self.q_source.insert(0, "手工测试")
@@ -571,8 +772,7 @@ class Shell:
         return DEFENSE_MOD.DefenseWhitelist()
 
     def _build_defense(self) -> None:
-        tab = ttk.Frame(self.notebook)
-        self.notebook.add(tab, text="防守白名单")
+        tab = self._new_section("防守白名单")
         ttk.Label(tab, text="演练模式：只记日志，不动真实防火墙/账号/服务/文件。",
                   foreground=AMBER).pack(anchor="w", padx=12, pady=(10, 0))
         self.d_entry = tk.StringVar(value="D-001")
@@ -652,8 +852,7 @@ class Shell:
         return self._loop_obj
 
     def _build_defense_loop(self) -> None:
-        tab = ttk.Frame(self.notebook)
-        self.notebook.add(tab, text="防守")
+        tab = self._new_section("防守")
         ttk.Label(tab, text="演练模式：只记日志，不动真实防火墙/账号/服务/文件。",
                   foreground=AMBER).pack(anchor="w", padx=12, pady=(10, 0))
         self.dl_status = tk.StringVar(value="Kill Switch：未知；会话：未登记")
@@ -886,8 +1085,7 @@ class Shell:
         return self._attack_obj
 
     def _build_attack(self) -> None:
-        tab = ttk.Frame(self.notebook)
-        self.notebook.add(tab, text="AI 调用")
+        tab = self._new_section("AI 调用")
         # 内容比窗口高：包进滚动容器，滚轮可翻到底部面板。
         tab = self._scrollable(tab)
         ttk.Label(tab, text="演练模式：只记计划与校验，不运行工具、不发包、不填假结果。",
@@ -1148,7 +1346,7 @@ class Shell:
                      f"【已提议 {prop['proposal_id']}，只提议、没执行】\n"
                      f"动作：{prop['action']} 目标：{prop['bssid']} "
                      f"校验：{prop['check_reason']}\n"
-                     "执行是另外的人工步骤：WiFi 走 WiFi 页签，"
+                     "执行是另外的人工步骤：WiFi 走左边 WiFi 安全实验，"
                      "攻击走上面“批准 / 演练执行”。")
 
     def ai_draft_report(self) -> None:
@@ -1328,13 +1526,12 @@ class Shell:
         return self._wifi_obj
 
     def _build_wifi(self) -> None:
-        # v0.4.13 仪表盘直接嵌进本页签（viz_embed.py），不再另开窗口。
+        # v0.4.13 仪表盘直接嵌进本版块（viz_embed.py），不再另开窗口。
         # 仪表盘是 v0.4.13 本身：范围、授权、Kill Switch、审计都按
-        # 它自己的门走；共用核心的发码、验码、批准在“审检与注册”页签。
-        tab = ttk.Frame(self.notebook)
-        self.notebook.add(tab, text="WiFi 安全实验")
+        # 它自己的门走；共用核心的发码、验码、批准在“审检与注册”版块。
+        tab = self._new_section("WiFi 安全实验")
         # AI 自主面板 + 仪表盘加进来后内容比窗口高：包进滚动容器，
-        # 与 AI 调用页签同一套做法（2026-12-01：页面上下滑不动）。
+        # 与 AI 调用版块同一套做法（2026-12-01：页面上下滑不动）。
         tab = self._scrollable(tab)
         self._viz_dash = None
         self._viz_frame = None
@@ -1345,7 +1542,7 @@ class Shell:
         top = ttk.Frame(tab)
         top.pack(fill="x", padx=12, pady=(8, 0))
         self.wf_status = tk.StringVar(
-            value="状态：仪表盘未打开，点一下本页签就嵌进来。")
+            value="状态：仪表盘未打开，选一下左边 WiFi 安全实验就嵌进来。")
         ttk.Label(top, textvariable=self.wf_status, foreground=AMBER,
                   wraplength=1000, justify="left").pack(
                       side="left", fill="x", expand=True)
@@ -1359,6 +1556,393 @@ class Shell:
         self._build_auto_panel(tab)
         self._wifi_body = ttk.Frame(tab)
         self._wifi_body.pack(fill="both", expand=True, padx=6, pady=6)
+
+    # -- Web 安全检测：左边栏独立版块，不在 WiFi 里（web-sidebar-v1）--------
+    # 锁定修复（web-lockfix-v1）：每张卡只保留一个模块对象，锁定和
+    # 检测共用它；之前每次点都新建对象，锁存在一个对象里、检测去
+    # 另一个新对象里找快照，才会出现“已锁定又让重新锁定”的死锁。
+    # 重启后锁定修复（web-restartlock-v1）：XSS/文件上传把快照存到
+    # 磁盘，重启后新对象一加载就有快照，界面内存里的锁定记录却丢
+    # 了——结束会话必须先建对象再清磁盘快照，锁定被拒“已锁定”时
+    # 也要先看磁盘快照是不是同一个目标。
+    # 三个模块（web_sqli / web_xss / web_upload）只做检测，不取数据、
+    # 不写、不删、不 POST 破坏性内容；接线只按任务给的接口写：
+    # lock_target(url, param) + sqli_scan / xss_scan / file_upload_scan，
+    # 返回 {vulnerable, evidence, method, reason}。模块文件本身不
+    # 在这里读、不在这里改；缺模块时显示“模块未安装”，不崩界面。
+    _WEB_SPECS = [
+        ("sqli", "SQL注入", "web_sqli.py", "WebSqli", "sqli_scan", "id"),
+        ("xss", "XSS", "web_xss.py", "WebXss", "xss_scan", "q"),
+        ("upload", "文件上传", "web_upload.py", "WebUpload",
+         "file_upload_scan", "file"),
+    ]
+
+    def _web_module(self, filename: str, modname: str):
+        """取一个 Web 模块：先同目录（load_module），再
+        /media/data/aitools。取不到返回 None，调用方显示
+        “模块未安装”，不抛错。"""
+        mod = load_module(modname, filename)
+        if mod is not None:
+            return mod
+        path = Path("/media/data/aitools") / filename
+        if not path.exists():
+            return None
+        try:
+            spec = importlib.util.spec_from_file_location(modname, path)
+            module = importlib.util.module_from_spec(spec)
+            sys.modules.setdefault(modname, module)
+            spec.loader.exec_module(module)
+            return module
+        except Exception:
+            return None
+
+    def _web_new_obj(self, spec):
+        """按规格建一个全新的模块对象（web-lockfix-v1 的第二处标记）。
+        只在该卡第一次需要时调用一次，结果缓存在
+        self._web_modules 里，锁定和检测共用同一个对象；
+        不再每次点击都新建——新建对象丢快照正是死锁的根子。"""
+        _key, _name, filename, classname, _scan, _param = spec
+        mod = self._web_module(filename, filename[:-3])
+        if mod is None:
+            raise RuntimeError("模块未安装")
+        cls = getattr(mod, classname, None)
+        if cls is None:
+            raise RuntimeError("模块未安装")
+        return cls()
+
+    def _web_obj(self, key: str, spec):
+        """取该卡缓存的模块对象，没有就建一个并缓存。"""
+        obj = self._web_modules.get(key)
+        if obj is None:
+            obj = self._web_new_obj(spec)
+            self._web_modules[key] = obj
+        return obj
+
+    def _build_web(self) -> None:
+        tab = self._new_section("Web 安全检测")
+        tab = self._scrollable(tab)
+        self._web_cards: dict = {}
+        self._web_locked: dict = {}
+        self._web_pending: dict = {}
+        self._web_modules: dict = {}
+        ttk.Label(tab, text="Web 安全检测",
+                  font=("TkDefaultFont", 13, "bold")).pack(
+                      anchor="w", padx=12, pady=(10, 0))
+        ttk.Label(tab, text="只做检测，不取数据、不写、不删；"
+                  "先填目标、点锁定，锁定成功才能点检测；"
+                  "检测不在打开页面时自动跑，只在点检测时跑。",
+                  foreground=MUTED, wraplength=1100,
+                  justify="left").pack(anchor="w", padx=12)
+        for key, name, _fn, _cls, _scan, default_param in self._WEB_SPECS:
+            card = tk.Frame(tab, bg=CARD, highlightbackground=BORDER,
+                            highlightthickness=1)
+            card.pack(fill="x", padx=12, pady=6)
+            tk.Label(card, text=name, bg=CARD, fg=TEXT,
+                     font=("TkDefaultFont", 11, "bold")).pack(
+                         anchor="w", padx=10, pady=(8, 0))
+            url_entry = self._row(card, "目标 URL")
+            param_entry = self._row(card, "参数")
+            param_entry.insert(0, default_param)
+            result_var = tk.StringVar(value="未锁定")
+            tk.Label(card, textvariable=result_var, bg=CARD, fg=MUTED,
+                     wraplength=1000, justify="left").pack(
+                         anchor="w", padx=10, pady=(0, 4))
+            btn_row = ttk.Frame(card)
+            btn_row.pack(fill="x", padx=10, pady=(0, 8))
+            ttk.Button(btn_row, text="锁定",
+                       command=lambda k=key: self._web_lock(k),
+                       style="Primary.TButton").pack(side="left")
+            ttk.Button(btn_row, text="检测",
+                       command=lambda k=key: self._web_scan(k),
+                       style="Primary.TButton").pack(side="left", padx=6)
+            ttk.Button(btn_row, text="结束会话",
+                       command=lambda k=key: self._web_end_session(k),
+                       ).pack(side="left", padx=6)
+            self._web_cards[key] = {
+                "name": name, "url_entry": url_entry,
+                "param_entry": param_entry, "result_var": result_var,
+            }
+        self.web_log = self._textbox(tab, height=6)
+
+    def _web_spec(self, key: str):
+        for spec in self._WEB_SPECS:
+            if spec[0] == key:
+                return spec
+        return None
+
+    def _web_set_result(self, key: str, text: str, ok: bool = False) -> None:
+        card = self._web_cards.get(key)
+        if card is None:
+            return
+        card["result_var"].set(text[:200])
+        # 日志只记模块名 + 结果，不记目标 URL、口令、PIN、证据全文。
+        try:
+            self._append(self.web_log,
+                         f"[{card['name']}] {text[:120]}")
+        except Exception:
+            pass
+
+    def _web_snapshot_targets(self, obj) -> list:
+        """从模块对象的 snapshot() 里读出已锁定的 (URL, 参数) 对。
+
+        快照形状不统一：有的是 {"target_url", "target_param"}，
+        有的是 {"targets": [{"url", "param"}]}，有的只有
+        snapshot_hash。能读到的对都返回，读不到返回空列表。"""
+        try:
+            snap = obj.snapshot() if hasattr(obj, "snapshot") else None
+        except Exception:  # noqa: BLE001
+            return []
+        if not isinstance(snap, dict):
+            return []
+        pairs: list = []
+
+        def _add(d) -> None:
+            if not isinstance(d, dict):
+                return
+            u = d.get("target_url") or d.get("url") or ""
+            p = d.get("target_param") or d.get("param") or ""
+            if u and p:
+                pairs.append((str(u), str(p)))
+
+        _add(snap)
+        targets = snap.get("targets")
+        if isinstance(targets, list):
+            for t in targets:
+                _add(t)
+        return pairs
+
+    def _web_has_snapshot(self, obj) -> bool:
+        """模块对象现在有没有磁盘/内存快照（目标对或哈希任一）。"""
+        if self._web_snapshot_targets(obj):
+            return True
+        try:
+            snap = obj.snapshot() if hasattr(obj, "snapshot") else None
+        except Exception:  # noqa: BLE001
+            return False
+        return bool(isinstance(snap, dict) and snap.get("snapshot_hash"))
+
+    @staticmethod
+    def _web_is_refusal(res) -> bool:
+        """lock_target / reset_snapshot 的返回值是不是拒绝。
+
+        形状有：False、(False, 原因)、{"ok": False}、
+        {"locked": False}、{"error"/"refused": ...}。成功形状：
+        True、(True, ...)、快照 dict、None，都不算拒绝。"""
+        if res is False:
+            return True
+        if isinstance(res, (tuple, list)):
+            return len(res) > 0 and res[0] is False
+        if isinstance(res, dict):
+            return (res.get("ok") is False or res.get("locked") is False
+                    or bool(res.get("error") or res.get("refused")))
+        return False
+
+    @staticmethod
+    def _web_reason_text(res, exc=None) -> str:
+        """从拒绝返回值或异常里取出原因文字。"""
+        if exc is not None:
+            return str(exc)
+        if isinstance(res, (tuple, list)):
+            parts = [str(p) for p in res[1:] if p]
+            return parts[0] if parts else ""
+        if isinstance(res, dict):
+            return str(res.get("reason") or res.get("error")
+                       or res.get("refused") or "")
+        if isinstance(res, str):
+            return res
+        return ""
+
+    def _web_lock(self, key: str) -> None:
+        spec = self._web_spec(key)
+        card = self._web_cards.get(key)
+        if spec is None or card is None:
+            return
+        url = card["url_entry"].get().strip()
+        param = card["param_entry"].get().strip()
+        if not url or not param:
+            self._web_set_result(key, "被拒：先填目标 URL 和参数")
+            return
+        # 同一个目标再点锁定：已经锁了，不再调 lock_target，直接
+        # 显示已锁定——之前这里每次都新建对象再调一次，才会被
+        # 模块以“本场快照不可改”拒绝。
+        if self._web_locked.get(key) == (url, param):
+            self._web_set_result(key, f"已锁定（参数 {param}），可以点检测",
+                                 ok=True)
+            return
+        # 已锁了另一个目标：先结束会话再锁新目标，不直接调 lock。
+        if self._web_locked.get(key) is not None:
+            self._web_set_result(key, "先结束会话再锁定新目标")
+            return
+        obj = None
+        res = None
+        try:
+            obj = self._web_obj(key, spec)
+            res = obj.lock_target(url, param)
+        except Exception as exc:  # noqa: BLE001
+            reason = str(exc)[:120]
+            if "已锁定" in reason and obj is not None:
+                # 重启后遗留的磁盘快照：同一个目标就认作已锁定，
+                # 不同目标才让先结束会话。
+                pairs = self._web_snapshot_targets(obj)
+                if (url, param) in pairs:
+                    self._web_locked[key] = (url, param)
+                    self._web_set_result(
+                        key, f"已锁定（参数 {param}），可以点检测", ok=True)
+                    return
+                if pairs:
+                    self._web_set_result(key, "先结束会话再锁定新目标")
+                    return
+            self._web_set_result(key, f"被拒：{reason}")
+            return
+        if self._web_is_refusal(res):
+            reason = self._web_reason_text(res)[:120]
+            if "已锁定" in reason and obj is not None:
+                pairs = self._web_snapshot_targets(obj)
+                if (url, param) in pairs:
+                    self._web_locked[key] = (url, param)
+                    self._web_set_result(
+                        key, f"已锁定（参数 {param}），可以点检测", ok=True)
+                    return
+                if pairs:
+                    self._web_set_result(key, "先结束会话再锁定新目标")
+                    return
+            self._web_set_result(key, f"被拒：{reason or '锁定失败'}")
+            return
+        self._web_locked[key] = (url, param)
+        self._web_set_result(key, f"已锁定（参数 {param}），可以点检测",
+                             ok=True)
+
+    def _web_end_session(self, key: str) -> None:
+        """结束本场会话（web-restartlock-v1）：先建对象再清磁盘快照。
+
+        重启后界面内存里的锁定记录丢了，但 XSS/文件上传的快照
+        还在磁盘上。旧代码只在有缓存对象时才调 reset_snapshot，
+        重启后缓存是空的，于是只显示“未锁定”，磁盘快照永远清
+        不掉，再点锁定就一直被拒。现在不管有没有缓存，都先建
+        一个对象（它会加载磁盘快照），再调 reset_snapshot() 清
+        掉。职业模式下模块拒绝清快照时，显示拒绝，不清界面
+        里的锁定记录；本来就没锁、磁盘上也没有快照时，只显示
+        “未锁定”，不报错。"""
+        card = self._web_cards.get(key)
+        if card is None:
+            return
+        spec = self._web_spec(key)
+        if spec is None:
+            self._web_locked.pop(key, None)
+            self._web_modules.pop(key, None)
+            self._web_set_result(key, "未锁定")
+            return
+        had_lock = self._web_locked.get(key) is not None
+        try:
+            obj = self._web_obj(key, spec)
+        except Exception as exc:  # noqa: BLE001
+            if had_lock:
+                self._web_set_result(key, f"被拒：{str(exc)[:120]}")
+                return
+            self._web_locked.pop(key, None)
+            self._web_modules.pop(key, None)
+            self._web_set_result(key, "未锁定")
+            return
+        has_snapshot = self._web_has_snapshot(obj)
+        try:
+            try:
+                res = obj.reset_snapshot()
+            except TypeError:
+                res = obj.reset_snapshot("结束会话")
+        except Exception as exc:  # noqa: BLE001
+            self._web_set_result(key, f"被拒：{str(exc)[:120]}")
+            return
+        if self._web_is_refusal(res):
+            reason = self._web_reason_text(res)[:120]
+            if had_lock or has_snapshot:
+                # 真有锁/快照但清不掉（职业模式）：显示拒绝，
+                # 界面锁定记录不动，磁盘快照也不动。
+                self._web_set_result(key, f"被拒：{reason or '清快照被拒'}")
+                return
+            # 本来就没锁、磁盘上也没有快照：拒绝没有意义。
+            self._web_locked.pop(key, None)
+            self._web_modules.pop(key, None)
+            self._web_set_result(key, "未锁定")
+            return
+        self._web_locked.pop(key, None)
+        self._web_modules.pop(key, None)
+        self._web_set_result(key, "未锁定")
+
+    def _web_scan(self, key: str) -> None:
+        spec = self._web_spec(key)
+        card = self._web_cards.get(key)
+        if spec is None or card is None:
+            return
+        url = card["url_entry"].get().strip()
+        param = card["param_entry"].get().strip()
+        locked = self._web_locked.get(key)
+        if locked is None or locked != (url, param):
+            self._web_set_result(key, "被拒：未锁定目标")
+            return
+        if self._web_modules.get(key) is None:
+            # 锁定的对象丢了（例如重启后）：当作未锁定，不新建
+            # 对象去测——新建对象没有快照，测了也是白拒。
+            self._web_set_result(key, "被拒：未锁定目标")
+            return
+        if self._web_pending.get(key, {}).get("thread") is not None \
+                and self._web_pending[key]["thread"].is_alive():
+            self._web_set_result(key, "检测进行中，稍等")
+            return
+        pending: dict = {"done": False, "result": None, "error": ""}
+        self._web_pending[key] = pending
+
+        def _run() -> None:
+            try:
+                # 用锁定那同一个缓存对象测，不新建：新建对象没有
+                # 快照，模块会以“未锁定目标”拒绝。
+                obj = self._web_modules.get(key)
+                if obj is None:
+                    raise RuntimeError("未锁定目标")
+                scan = getattr(obj, spec[4])
+                pending["result"] = scan(url, param)
+            except Exception as exc:  # noqa: BLE001
+                pending["error"] = str(exc)
+            finally:
+                pending["done"] = True
+
+        pending["thread"] = threading.Thread(target=_run, daemon=True)
+        pending["thread"].start()
+        self._web_set_result(key, "检测进行中……")
+        self.root.after(500, lambda k=key: self._web_poll(k))
+
+    def _web_poll(self, key: str) -> None:
+        pending = self._web_pending.get(key)
+        if pending is None:
+            return
+        thread = pending.get("thread")
+        if thread is not None and thread.is_alive():
+            self.root.after(500, lambda k=key: self._web_poll(k))
+            return
+        if pending.get("error"):
+            self._web_set_result(key, f"被拒：{pending['error'][:120]}")
+            return
+        res = pending.get("result")
+        if isinstance(res, dict):
+            vulnerable = res.get("vulnerable")
+            method = str(res.get("method") or "")[:60]
+            reason = str(res.get("reason") or "")[:120]
+            evidence = str(res.get("evidence") or "")[:120]
+            if vulnerable:
+                text = f"发现可利用（{method}）：{reason}"
+                if evidence:
+                    text += f"；证据：{evidence}"
+            elif vulnerable is False:
+                text = f"未发现（{method}）：{reason}" if reason \
+                    else "未发现"
+            else:
+                text = f"被拒：{reason}" if reason else "被拒：检测无结果"
+            self._web_set_result(key, text, ok=bool(vulnerable))
+        elif isinstance(res, bool):
+            self._web_set_result(key,
+                                 "发现可利用" if res else "未发现",
+                                 ok=res)
+        else:
+            self._web_set_result(key, "被拒：检测无结果")
 
     # -- AI 自主：人只选目标、批一次，机器跑全程 ------------------------------
     def _build_auto_panel(self, tab) -> None:
@@ -1377,8 +1961,10 @@ class Shell:
         ttk.Label(row, text="已批准会话序号", width=16).pack(side="left")
         self.auto_serial = ttk.Entry(row, width=20)
         self.auto_serial.pack(side="left")
-        ttk.Button(row, text="登记会话", command=self._auto_register,
-                   style="Primary.TButton").pack(side="left", padx=6)
+        self._auto_register_btn = ttk.Button(
+            row, text="登记会话", command=self._auto_register,
+            style="Primary.TButton")
+        self._auto_register_btn.pack(side="left", padx=6)
         self.auto_status = tk.StringVar(value="状态：未登记")
         ttk.Label(row, textvariable=self.auto_status,
                   foreground=MUTED).pack(side="left")
@@ -1396,14 +1982,19 @@ class Shell:
         self.auto_channel = ttk.Entry(row2, width=6)
         self.auto_channel.pack(side="left")
         self.auto_channel.insert(0, "6")
+        ttk.Label(row2, text="门牌号（可选）", width=11).pack(side="left")
+        self.auto_room = ttk.Entry(row2, width=8)
+        self.auto_room.pack(side="left")
         ttk.Button(row2, text="从仪表盘选中目标填入",
                    command=self._auto_fill_target).pack(side="left", padx=6)
         ttk.Button(row2, text="锁定目标", command=self._auto_lock,
                    style="Primary.TButton").pack(side="left")
         row3 = ttk.Frame(panel)
         row3.pack(fill="x", pady=3)
-        ttk.Button(row3, text="一次批准（管整场）", command=self._auto_approve,
-                   style="Primary.TButton").pack(side="left")
+        self._auto_approve_btn = ttk.Button(
+            row3, text="一次批准（管整场）", command=self._auto_approve,
+            style="Primary.TButton")
+        self._auto_approve_btn.pack(side="left")
         ttk.Button(row3, text="开始自主", command=self._auto_start,
                    style="Primary.TButton").pack(side="left", padx=6)
         ttk.Button(row3, text="停止", command=self._auto_stop,
@@ -1411,10 +2002,29 @@ class Shell:
         self.auto_step = tk.StringVar(value="步骤：未开始")
         ttk.Label(row3, textvariable=self.auto_step,
                   foreground=MUTED).pack(side="left", padx=6)
-        ttk.Label(panel, text="WPS -p 永不自动；只动锁定快照内的一个目标；"
-                  "停止只停本轮，不锁 Kill Switch；跑完换目标要结束会话、"
-                  "用新码重开一场。",
-                  foreground=MUTED).pack(anchor="w")
+        self.auto_mode_note = ttk.Label(
+            panel, text="WPS -p 永不自动；只动锁定快照内的一个目标；"
+            "停止只停本轮，不锁 Kill Switch；跑完换目标要结束会话、"
+            "用新码重开一场；deauth 后端默认 aireplay-ng，"
+            "mdk4 缺失自动回落；特权默认 root 直跑，polkit 需先装策略。",
+            foreground=MUTED)
+        self.auto_mode_note.pack(anchor="w")
+        row4 = ttk.Frame(panel)
+        row4.pack(fill="x", pady=3)
+        ttk.Label(row4, text="deauth 后端", width=16).pack(side="left")
+        self.auto_deauth = ttk.Combobox(
+            row4, values=["aireplay-ng", "mdk4", "auto"], width=12,
+            state="readonly")
+        self.auto_deauth.set("aireplay-ng")
+        self.auto_deauth.pack(side="left")
+        ttk.Label(row4, text="特权", width=8).pack(side="left")
+        self.auto_priv = ttk.Combobox(
+            row4, values=["root", "polkit"], width=10, state="readonly")
+        self.auto_priv.set("root")
+        self.auto_priv.pack(side="left")
+        self.auto_priv_status = tk.StringVar(value="特权：未检测")
+        ttk.Label(row4, textvariable=self.auto_priv_status,
+                  foreground=MUTED).pack(side="left", padx=6)
         self.auto_log = self._textbox(panel, height=5)
 
     def _auto_loop(self):
@@ -1422,7 +2032,12 @@ class Shell:
             raise RuntimeError("同目录没有 wifi_auto_loop.py。")
         if getattr(self, "_auto_obj", None) is None:
             dry = os.environ.get("WIFI_AUTO_DRY_RUN") == "1"
-            self._auto_obj = AUTO_LOOP_MOD.WifiAutoLoop(dry_run=dry)
+            deauth = getattr(self, "auto_deauth", None)
+            priv = getattr(self, "auto_priv", None)
+            self._auto_obj = AUTO_LOOP_MOD.WifiAutoLoop(
+                dry_run=dry,
+                deauth_backend=deauth.get() if deauth else "aireplay-ng",
+                privilege=priv.get() if priv else "root")
             self._auto_attach_dash()
         return self._auto_obj
 
@@ -1447,12 +2062,28 @@ class Shell:
         except Exception:
             return
         tgt = st.get("target") or {}
+        if st.get("serial") == "exam-mode":
+            sess = "考试模式（无序号）"
+        elif st.get("serial"):
+            sess = "已登记 " + st["serial"]
+        else:
+            sess = "未登记"
         self.auto_status.set(
-            f"状态：{'已登记 ' + st['serial'] if st.get('serial') else '未登记'}"
+            f"状态：{sess}"
             f"；{'已锁定 ' + str(tgt.get('bssid', '')) if tgt else '未锁定'}"
             f"；{'已批准一次' if st.get('approved') else '未批准'}")
         self.auto_step.set(f"步骤：{st.get('step') or '未开始'}"
                            f"（{st.get('status') or ''}）")
+        if PRIV_MOD is not None:
+            try:
+                pst = PRIV_MOD.status()
+                self.auto_priv_status.set(
+                    "特权：" + {"root": "root 运行",
+                               "polkit": "polkit 可用",
+                               "unprivileged": "未装 polkit，按 root 跑"}
+                    [pst["mode"]])
+            except Exception:
+                pass
 
     def _auto_register(self) -> None:
         try:
@@ -1469,7 +2100,7 @@ class Shell:
         if dash is None:
             messagebox.showwarning(
                 "仪表盘没嵌进来",
-                "先点进 WiFi 页签，等仪表盘嵌进来、在 AP 列表里选一个目标，"
+                "先选左边 WiFi 安全实验，等仪表盘嵌进来、在 AP 列表里选一个目标，"
                 "再点这个按钮；也可以直接在上面手填 BSSID / SSID / 信道。")
             return
         try:
@@ -1493,7 +2124,7 @@ class Shell:
             self._auto_attach_dash()
             snap = self._auto_loop().lock_target(
                 self.auto_bssid.get(), self.auto_ssid.get(),
-                self.auto_channel.get())
+                self.auto_channel.get(), room=self.auto_room.get())
         except Exception as exc:  # noqa: BLE001
             messagebox.showwarning("锁定失败", str(exc))
             return
@@ -1517,6 +2148,10 @@ class Shell:
             return
         try:
             loop = self._auto_loop()
+            # 面板选择在开始前生效：循环对象已建好时也照样改，
+            # 下一轮就用新的后端与特权方式。
+            loop.set_deauth_backend(self.auto_deauth.get())
+            loop.set_privilege(self.auto_priv.get())
             self._auto_attach_dash()
             self._auto_last_seq = loop.status()["log_seq"]
             self._auto_error = ""
@@ -1565,14 +2200,10 @@ class Shell:
             return
         self._append(self.auto_log, "【已点停止：先杀当前链，再在步骤之间停下】")
 
-    def _on_tab_changed(self, _event=None) -> None:
-        # 懒加载：第一次点进 WiFi 页签才嵌仪表盘，启动不被它拖住；
+    def _on_section_changed(self, name: str) -> None:
+        # 懒加载：第一次点进 WiFi 版块才嵌仪表盘，启动不被它拖住；
         # 平台不在场时不反复试，等用户点“重试嵌入”。
-        try:
-            text = self.notebook.tab(self.notebook.select(), "text")
-        except tk.TclError:
-            return
-        if (text == "WiFi 安全实验" and not self._viz_embedded
+        if (name == "WiFi 安全实验" and not self._viz_embedded
                 and not self._viz_embed_failed):
             self._embed_wifi()
 
@@ -1662,8 +2293,7 @@ class Shell:
 
     # -- 报告 ----------------------------------------------------------------
     def _build_report(self) -> None:
-        tab = ttk.Frame(self.notebook)
-        self.notebook.add(tab, text="报告")
+        tab = self._new_section("报告")
         self.r_project = self._row(tab, "项目代号")
         self.r_client = self._row(tab, "客户")
         self.r_author = self._row(tab, "作者")
@@ -1841,13 +2471,12 @@ class Shell:
         return OWASP_MOD.OWASPKB()
 
     def _build_kb(self) -> None:
-        tab = ttk.Frame(self.notebook)
-        self.notebook.add(tab, text="知识库")
+        tab = self._new_section("知识库")
         self.kb_mode = tk.StringVar(value="PTES")
         if PTES_MOD is None and ATTACK_MOD is None and OWASP_MOD is None:
             self._stub_body(tab, "缺 ptes_kb.py / attack_kb.py / owasp_kb.py",
                             "同目录没有 ptes_kb.py、attack_kb.py 和 owasp_kb.py，"
-                            "知识库打不开。\n先下载这三个文件再进这个页签。")
+                            "知识库打不开。\n先下载这三个文件再选这个版块。")
             return
         header = ("PTES 七阶段骨架 + ATT&CK 企业域 15 战术骨架 + "
                   "OWASP WSTG v4.2 12 测试类别骨架已入库；"
@@ -2189,8 +2818,7 @@ class Shell:
 
     # -- 底账 ---------------------------------------------------------------
     def _build_audit_tab(self) -> None:
-        tab = ttk.Frame(self.notebook)
-        self.notebook.add(tab, text="底账")
+        tab = self._new_section("底账")
         row = ttk.Frame(tab)
         row.pack(fill="x", padx=12, pady=6)
         ttk.Button(row, text="验链", command=self.audit_chain).pack(side="left")
