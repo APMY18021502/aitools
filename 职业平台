@@ -1,7 +1,12 @@
 平台启动命令
-python3 career-platform-gui.py
+cd /media/data/aitools && sudo python3 career-platform-gui.py
+sudo python3 career-platform-gui.py
+建立网卡
+sudo iw dev wlan1 interface add wlan1mon type monitor
 
-
+sudo ip link set wlan1mon up
+八分钟
+python3 demo_run.py
 
 验码和会话两个工具都在改，改完发你。
 

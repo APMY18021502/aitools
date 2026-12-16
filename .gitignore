@@ -1,33 +1,11 @@
-# aitools - career platform .gitignore
-# Secrets and runtime state must NEVER be pushed.
-# admin private key + issuance log
-admin-data/
-# platform runtime state: consumed codes, revoked table, audit ledger, defense/attack state
-platform-data/
-# Python bytecode
-__pycache__/
-*.pyc
-*.pyo
-# Backups of patched files
-*.bak0413
-*.bak
-# Databases and logs (task history, audit logs live on the machine only)
-*.db
-*.sqlite
-*.sqlite3
-*.log
-# WiFi platform runtime data (inside the local copy)
-visual-cracking-platform-v04-13/tasks.db
-visual-cracking-platform-v04-13/audit/
-visual-cracking-platform-v04-13/__pycache__/
-visual-cracking-platform-v04-13/vizcrack/__pycache__/
-visual-cracking-platform-v04-13/web/__pycache__/
-# Top-level duplicate copies of the hopping patch (the real ones live in vizcrack/)
-/chains.py
-/gui.py
-# Duplicate download
-platform-session (1).py
-# Editor / OS
-.DS_Store
-*.swp
-*~
+*.old
+*.old2
+*.old3
+*.old4
+*.old5
+*.old6
+*.old7
+*.top-old
+visual-cracking-platform-v04-13/reports/
+strata_gui_ctk_agent.py
+web_sqli_unreachable_v1.py
