@@ -77,6 +77,107 @@ PMKID_IFACE = "wlan1"
 # Hashcat's verified run took 1m38s on sage.policy.txt; the 3-min
 # window is a measured fact, not a platform deadline.
 
+
+# --- attack-persist-v1: persistence policy (pure, testable) -----------
+# Retry ceilings per auto-chain step. PMKID/handshake captures are
+# minutes each, so 2 rounds; Pixie association is cheap to re-try
+# after radio recovery, so 3. Default PIN / PIN brute are already
+# exhaustive loops and are not re-run wholesale.
+RETRY_LIMITS = {"PMKID": 2, "Pixie": 3, "握手": 2}
+# Kinds that must never be retried: success, user/Kill-Switch stop,
+# WPS locked/rate-limited (retrying only extends the lock), and
+# hash_exhausted (a hash WAS captured; re-capturing changes nothing).
+NON_RETRY_KINDS = {"cracked", "cancelled", "wps_locked",
+                   "wps_rate_limited", "hash_exhausted",
+                   "wps_pin_only", "radio_fail"}
+HANDSHAKE_WINDOW_S = 300          # attack-persist-v1: was 180
+CLIENT_CHECK_INTERVAL_S = 15      # attack-persist-v1: recheck clients
+DEAUTH_MIN_INTERVAL_S = 45        # attack-persist-v1: deauth spacing
+SIGNAL_WEAK_DBM = -80             # attack-persist-v1: weak threshold
+
+
+def retry_decision(step: str, attempt: int, kind: str) -> tuple[bool, str]:
+    """attack-persist-v1: should `step` run another round?
+
+    attempt is the round just finished (1-based)."""
+    if kind in NON_RETRY_KINDS:
+        return False, f"{kind} 不重试"
+    limit = RETRY_LIMITS.get(step, 1)
+    if attempt >= limit:
+        return False, f"已达重试上限 {limit} 轮"
+    return True, f"第 {attempt} 轮未成，准备第 {attempt + 1}/{limit} 轮"
+
+
+def clients_for_bssid(stations, bssid: str) -> list[dict]:
+    """attack-persist-v1: stations associated to the target AP.
+
+    (not associated) / broadcast rows from airodump CSV are not
+    clients of this AP and must not trigger deauth."""
+    want = (bssid or "").strip().upper()
+    out = []
+    for st in stations or []:
+        if str(st.get("bssid", "")).strip().upper() == want and want:
+            out.append(st)
+    return out
+
+
+def signal_warning(power) -> str:
+    """attack-persist-v1: weak-signal warning text, '' if fine."""
+    try:
+        dbm = int(float(power))
+    except (TypeError, ValueError):
+        return ""
+    if dbm and dbm <= SIGNAL_WEAK_DBM:
+        return (f"信号警告：{dbm}dBm 很弱（≤{SIGNAL_WEAK_DBM}dBm），"
+                "关联/deauth 可能无回应，建议换位置靠近目标再跑；"
+                "继续跑也大概率白等。")
+    return ""
+
+
+_CONCLUSION_KIND = {
+    "cracked": "成功", "cancelled": "取消", "wps_locked": "被锁定",
+    "wps_rate_limited": "被限速", "timeout": "超时",
+    "hash_exhausted": "抓到 hash 但词表穷举",
+    "assoc_fail": "关联失败", "radio_fail": "射频未就绪",
+    "exception": "异常", "failed": "未抓到/未破解",
+    "wps_pin_only": "只得到 PIN",
+}
+
+
+def step_conclusion(step: str, outcome: dict, attempt: int = 1,
+                    limit: int = 1) -> str:
+    """attack-persist-v1: one clean conclusion line per step round."""
+    kind = str(outcome.get("kind", "failed"))
+    verdict = _CONCLUSION_KIND.get(kind, kind)
+    note = redact_line(str(outcome.get("note", "")))
+    return (f"结论：{step} 第 {attempt}/{limit} 轮 → {verdict}"
+            f"（{note}）")
+
+
+# attack-persist-v1: existing wordlists only, small/room-pattern
+# first, giant lists last. No mask brute force is added here.
+WORDLIST_CANDIDATES = (
+    ("房间规律小词表", "~/room_wordlist.txt"),
+    ("房间规律小词表", "/media/data/aitools/room_wordlist.txt"),
+    ("sage.policy", "~/sage.policy.txt"),
+    ("hashmob 大词表", "/media/data/wordlists/hashmob.net_2025.user.found"),
+    ("weakpass_4 大词表", "/media/data/wordlists/weakpass_4.txt"),
+)
+
+
+def wordlist_candidates(exists=None) -> list[dict]:
+    """attack-persist-v1: ordered existing wordlists, de-duplicated."""
+    exists = exists or os.path.exists
+    out, seen = [], set()
+    for label, raw in WORDLIST_CANDIDATES:
+        path = os.path.expanduser(raw)
+        if path in seen or not exists(path):
+            continue
+        seen.add(path)
+        out.append({"label": label, "path": path})
+    return out
+
+
 FAIL_NEXT_STEP = {
     "no_handshake": "未抓到握手：确认客户端在线且有流量，重新 deauth 后再抓一次",
     "wps_locked": "WPS 已锁定：改走握手 + hashcat，不要反复打 PIN",

@@ -565,6 +565,17 @@ def set_channel_command(iface: str, channel: int) -> list[str]:
     return ["iw", "dev", iface, "set", "channel", str(channel)]
 
 
+def channel_recheck(channel: int, monitor_iface: str = "wlan1mon",
+                    attack_iface: str = "wlan1") -> tuple[bool, str]:
+    """attack-persist-v1: between retry rounds / after WPS
+    association failure, verify the monitor interface is ready and
+    still on the target channel; rebuild is the caller's job."""
+    ready, reason = wlan1mon_ready(monitor_iface)
+    if not ready:
+        return False, f"监听口未就绪（{reason}），需要重建"
+    return switch_channel(channel, monitor_iface, attack_iface)
+
+
 def switch_channel(channel: int, monitor_iface: str = "wlan1mon",
                    attack_iface: str = "wlan1") -> tuple[bool, str]:
     """Auto-switch the monitor interface to `channel` (v0.2), verified after.
