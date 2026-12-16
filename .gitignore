@@ -9,3 +9,14 @@
 visual-cracking-platform-v04-13/reports/
 strata_gui_ctk_agent.py
 web_sqli_unreachable_v1.py
+__pycache__/
+admin-data/
+platform-data/
+visual-cracking-platform-v04-13/audit/
+visual-cracking-platform-v04-13/tasks.db
+*.bak0413
+*.log
+platform-session (1).py
+/gui.py
+/chains.py
+/nic.py
