@@ -422,18 +422,36 @@ def auto_select_interfaces(sysfs_base: str = "/sys/class/net",
             score += 2
         if row.get("driver"):
             score += 1
+        # nic-autoselect-v1: an associated/up card is the one
+        # pinning the radio to a channel; prefer it on ties.
+        if str(row.get("channel", "")).isdigit():
+            score += 1
+        if row.get("state") == "UP":
+            score += 1
         return score
 
-    monitor_row = next((r for r in wireless if r.get("mode") == "monitor"), None)
-    candidates = [r for r in wireless if r.get("mode") != "monitor"]
+    # nic-autoselect-v1: '<parent>mon' interfaces are the monitor
+    # role by name, whatever type they currently report. Kali
+    # 2026-12-18: wlan1mon existed as type managed with the same
+    # RTL8812AU chipset/driver as wlan1, tied on rank and won as
+    # "attack card"; the monitor then became wlan1monmon and the
+    # whole chain rebuilt the wrong interface. Virtual monitor
+    # names are never attack candidates.
+    candidates = [r for r in wireless
+                  if r.get("mode") != "monitor"
+                  and not r["name"].endswith("mon")]
     attack = ""
     if candidates:
         attack = max(candidates, key=_rank)["name"]
-    elif monitor_row:
-        attack = "wlan1"
     if not attack:
-        attack = wireless[0]["name"]
-    monitor = monitor_row["name"] if monitor_row else f"{attack}mon"
+        # Only monitor-role interfaces seen: derive the parent.
+        mon_names = [r["name"] for r in wireless
+                     if r["name"].endswith("mon")]
+        attack = mon_names[0][:-3] if mon_names else "wlan1"
+    # nic-autoselect-v1: the monitor interface is the virtual
+    # '<attack>mon' on the same phy, always. An existing stray
+    # monitor on another name (wlan1monmon) is never adopted.
+    monitor = f"{attack}mon"
     reason = (f"攻击卡 {attack}（{next((r.get('chipset', '') for r in wireless if r['name'] == attack), '')}），"
               f"监听口 {monitor}")
     return attack, monitor, reason
@@ -487,9 +505,21 @@ def is_wireless(iface: str) -> bool:
 
 
 def is_virtual_iface(iface: str) -> bool:
-    """platform-complete-v1: virtual monitor has no device symlink;
-    a physical card left in monitor mode (PMKID) does — it must be
-    set back to managed, never `iw dev del`eted."""
+    """Virtual monitor interface, by role name or by sysfs.
+
+    nic-autoselect-v1: the device-symlink test alone is not
+    reliable — cfg80211 virtual interfaces on this USB card can
+    carry a device symlink, so wlan1monmon was treated as a
+    physical card and "restored" to managed (Kali 2026-12-18,
+    then `ip link up` failed 'Name not unique on network').
+    A '<parent>mon' name whose parent interface exists is the
+    virtual monitor by construction. A physical card left in
+    monitor mode (PMKID, e.g. wlan1 itself) has no 'mon' suffix
+    and keeps the device-symlink test — set back to managed,
+    never `iw dev del`eted."""
+    if iface.endswith("mon") and len(iface) > 3 and \
+            os.path.exists(f"/sys/class/net/{iface[:-3]}"):
+        return True
     return not os.path.exists(f"/sys/class/net/{iface}/device")
 
 
@@ -576,14 +606,24 @@ def channel_recheck(channel: int, monitor_iface: str = "wlan1mon",
     return switch_channel(channel, monitor_iface, attack_iface)
 
 
+def bounce_channel(channel: int) -> int:
+    """nic-no-saved-net-v1: same-band neighbour for the rebuild
+    TX bounce; bouncing 36->1 crosses bands and can fail on a
+    5G-only association state."""
+    ch = int(channel)
+    if ch <= 14:
+        return 1 if ch != 1 else 6
+    if ch <= 64:
+        return 44 if ch != 44 else 36
+    return 149 if ch != 149 else 36
+
+
 def switch_channel(channel: int, monitor_iface: str = "wlan1mon",
                    attack_iface: str = "wlan1") -> tuple[bool, str]:
     """Auto-switch the monitor interface to `channel` (v0.2), verified after.
 
-    Preferred path: setup-wlan1mon-v2.sh <channel> (rebuilds wlan1mon
-    and reports PASS/FAIL) — only when the monitor interface IS
-    wlan1mon, which is what that script builds. Any other monitor
-    interface goes direct: `iw dev <mon> set channel`. Verification:
+    Direct `iw dev <mon> set channel`, no external script and no
+    saved-network connection. Verification:
     `iw dev <mon> info` must show the requested channel. Returns
     (ok, reason); on failure the caller must NOT blind-run on the
     wrong channel. chan-free-radio-v1: under the -1 quirk, a free
@@ -601,15 +641,9 @@ def switch_channel(channel: int, monitor_iface: str = "wlan1mon",
     ready, ready_reason = wlan1mon_ready(monitor_iface)
     if not ready:
         return False, f"监听口未就绪：{ready_reason}"
-    script = setup_wlan1mon_script()
-    if script and monitor_iface == "wlan1mon":
-        res = run_commands([privileged([script, str(ch)])], timeout=30)
-        out = res[0]["out"] if res else ""
-        if res and res[0]["rc"] == 0 and "PASS" in out:
-            ready, ready_reason = wlan1mon_ready(monitor_iface)
-            if ready:
-                return True, f"setup-wlan1mon-v2.sh {ch} PASS"
-            return False, f"换信道后监听口未就绪：{ready_reason}"
+    # nic-no-saved-net-v1: 不再优先走 ~/setup-wlan1mon-v2.sh，
+    # 那脚本会连接保存的 asus3000 定信道，换机器不存在或定错。
+    # 一律直接 iw set channel + 下面的关联释放验证。
     res = run_commands([privileged(set_channel_command(monitor_iface, ch))], timeout=10)
     if not res or res[0]["rc"] != 0:
         return False, f"换信道失败：{res[0]['out'] if res else '无结果'}"
@@ -677,27 +711,23 @@ def current_scan_channel(monitor_iface: str = "wlan1mon",
     appeared). The scan must follow the monitor interface's
     current channel instead.
 
-    Priority — the same verification order as switch_channel:
-    1. the monitor interface's own reported channel, when it is a
-       real channel number (1-200);
-    2. the attack interface's associated channel — on this card the
-       radio follows the associated station, and wlan1mon itself
-       reports -1 (rtw88 quirk, see switch_channel);
-    3. `default` (6: asus3000's channel, the long-standing safe
-       fallback) when neither reports a channel.
-    Never raises; unknown/missing data falls through to the default.
+    Priority: the monitor interface's own reported channel when
+    it is a real channel number (1-200), else `default` (6).
+    nic-no-saved-net-v1: the attack interface's associated
+    channel is NOT used — that is the saved network's channel,
+    which pinned rebuilds to asus3000's channel on this machine
+    and does not exist on a machine without that saved network.
+    The caller prefers the selected target's channel over this.
+    Never raises; unknown/missing data falls through to default.
     """
     try:
         iw = parse_iw_dev(_run(["iw", "dev"]))
         mon_ch = (iw.get(monitor_iface, {}).get("channel") or "").strip()
         if mon_ch.isdigit() and 1 <= int(mon_ch) <= 200:
             return int(mon_ch), f"{monitor_iface} 当前信道 {mon_ch}"
-        atk_ch = (iw.get(attack_iface, {}).get("channel") or "").strip()
-        if atk_ch.isdigit() and 1 <= int(atk_ch) <= 200:
-            return int(atk_ch), f"{attack_iface} 已关联在信道 {atk_ch}，收音机在该信道"
     except (ValueError, OSError):
         pass
-    return default, f"未读到监听口/攻击卡信道，沿用默认信道 {default}"
+    return default, f"未读到监听口信道，沿用默认信道 {default}"
 
 
 def stop_interface_commands(iface: str, mode: str = "") -> list[list[str]]:
@@ -711,12 +741,17 @@ def stop_interface_commands(iface: str, mode: str = "") -> list[list[str]]:
     if iface == "eth0" or not is_wireless(iface):
         return []
     mode = mode or _live_mode(iface)
-    if mode == "monitor":
-        if is_virtual_iface(iface):
+    # nic-monitor-rebuild-v1: a virtual '<parent>mon' interface is
+    # the monitor interface whatever type it currently reports.
+    # Kali 2026-12-18: wlan1mon existed as type managed/DOWN, so
+    # stop/start treated it as a station and ran nmcli against a
+    # device NetworkManager does not know. Delete it instead.
+    if iface.endswith("mon") and is_virtual_iface(iface):
+        if os.path.exists(f"/sys/class/net/{iface}"):
             return [privileged(["iw", "dev", iface, "del"])]
+        return []
+    if mode == "monitor":
         return restore_physical_commands(iface)
-    if not mode and iface.endswith("mon") and is_virtual_iface(iface):
-        return [privileged(["iw", "dev", iface, "del"])]
     if _known_iface(iface):
         return disconnect_commands(iface)
     raise ValueError(f"未知网卡: {iface}")
@@ -734,47 +769,41 @@ def start_interface_commands(iface: str, mode: str = "",
         if not (iface.endswith("mon") and len(iface) > 3):
             return []
     mode = mode or _live_mode(iface)
-    if mode == "monitor" or (not mode and iface.endswith("mon")):
+    # nic-monitor-rebuild-v1: '<parent>mon' names the virtual
+    # monitor interface by role, not by its current type. An
+    # existing wlan1mon reporting type managed (Kali 2026-12-18,
+    # DOWN) must be rebuilt as monitor, never nmcli-connected.
+    monitor_intent = iface.endswith("mon") and is_virtual_iface(iface)
+    if mode == "monitor" or monitor_intent:
         if not is_virtual_iface(iface) and mode == "monitor":
             # Physical card in monitor mode: restore managed first.
             return restore_physical_commands(iface)
         ready, _reason = wlan1mon_ready(iface)
         if ready:
             return [privileged(["ip", "link", "set", iface, "up"])]
-        script = setup_wlan1mon_script()
-        if script and iface == "wlan1mon":
-            return [privileged([script, str(channel)])]
+        # nic-no-saved-net-v1: 不走外部 setup 脚本（它连接保存
+        # 网络定信道），一律 iw interface add 建监听口。
         real_parent = parent
         if iface.endswith("mon") and iface[:-3] and \
                 not _known_iface(parent):
             real_parent = iface[:-3]
-        return [privileged(["iw", "dev", real_parent, "interface",
-                            "add", iface, "type", "monitor"]),
-                privileged(["ip", "link", "set", iface, "up"])]
+        exists = os.path.exists(f"/sys/class/net/{iface}")
+        if exists and mode == "monitor":
+            # Right type, just down: bring it up, do not recreate.
+            return [privileged(["ip", "link", "set", iface, "up"])]
+        cmds = []
+        if exists:
+            # Wrong type (managed/P2P-device/...): delete first,
+            # `interface add` would fail with the name taken.
+            cmds.append(privileged(["iw", "dev", iface, "del"]))
+        cmds += [privileged(["iw", "dev", real_parent, "interface",
+                             "add", iface, "type", "monitor"]),
+                 privileged(["ip", "link", "set", iface, "up"])]
+        return cmds
     if _known_iface(iface):
+        # nic-no-saved-net-v1: 物理卡启动只交回 NM 管理并 up，
+        # 不连接保存的网络——连哪个网、定哪个信道不由启动决定。
         return [["nmcli", "dev", "set", iface, "managed", "yes"],
-                ["nmcli", "device", "connect", iface]]
+                privileged(["ip", "link", "set", iface, "up"])]
     raise ValueError(f"未知网卡: {iface}")
 
-
-def setup_wlan1mon_script() -> str:
-    """platform-complete-v1: find setup script under the real
-    user's home even when the platform runs via sudo (SUDO_USER),
-    and require it executable."""
-    homes = []
-    sudo_user = os.environ.get("SUDO_USER", "")
-    if sudo_user and sudo_user != "root":
-        homes.append(f"/home/{sudo_user}")
-    homes.append(os.path.expanduser("~"))
-    candidates = []
-    for home in homes:
-        candidates += [
-            os.path.join(home, "setup-wlan1mon-v2.sh"),
-            os.path.join(home, "下載", "setup-wlan1mon-v2.sh"),
-            os.path.join(home, "workspace", "your_files",
-                         "setup-wlan1mon-v2.sh"),
-        ]
-    for path in candidates:
-        if os.path.isfile(path) and os.access(path, os.X_OK):
-            return path
-    return ""

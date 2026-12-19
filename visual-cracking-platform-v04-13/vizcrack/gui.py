@@ -631,6 +631,11 @@ class Dashboard:
                 self.log(f"启动对账：清理旧扫描临时文件 {removed} 个。")
             ready, reason = nic.wlan1mon_ready(self._monitor_iface)
             self.log(f"启动对账：监听口 {'就绪' if ready else '未就绪'}（{reason}）。")
+            # nic-no-saved-net-v1: 默认自动接管攻击卡，不用点
+            # 「启动」。平台一开就断开保存网络、managed-no 防
+            # 自动重连、建好监听口；人只选目标和批准，机器做事。
+            # 延后 300ms 让窗口先显示，日志能看见全过程。
+            self.root.after(300, self._auto_takeover_radio)
 
     # -- audit helpers (v0.4, fail-closed) -----------------------------------
     def _audit_event(self, event_type: str, **kwargs) -> bool:
@@ -1961,6 +1966,12 @@ class Dashboard:
             return True
         with self._restore_lock:
             attack = getattr(self, "_attack_iface", "wlan1")
+            # nic-autoselect-v1: defence in depth — the attack
+            # card is never a '<parent>mon' monitor interface;
+            # nmcli does not know it (Kali 2026-12-18 hand-back
+            # rc=10). Hand back the parent card instead.
+            if attack.endswith("mon") and len(attack) > 3:
+                attack = attack[:-3]
             ok = True
             try:
                 mode = nic._live_mode(attack)
@@ -1969,8 +1980,12 @@ class Dashboard:
             cmds = []
             if mode == "monitor" and not nic.is_virtual_iface(attack):
                 cmds += nic.restore_physical_commands(attack)
-            cmds.append(["nmcli", "dev", "set", attack,
-                         "managed", "yes"])
+            # nic-no-saved-net-v1: 只在真交回时 managed yes。启动
+            # 对账无条件 managed yes 会触发 NM 自动连保存网络，
+            # 平台没点启动射频就被定在保存网络信道（CH11）。
+            if mode == "monitor" or self._card_released:
+                cmds.append(["nmcli", "dev", "set", attack,
+                             "managed", "yes"])
             for res in nic.run_commands(cmds, timeout=15):
                 if res.get("rc") != 0:
                     ok = False
@@ -1987,7 +2002,10 @@ class Dashboard:
                     self.log(msg)
                 else:
                     self._ui_queue.put(("log", msg))
-            self._card_released = False
+            # 交回失败保留标志，下次 restore 还会重试 managed yes，
+            # 不假装已交回。
+            if ok:
+                self._card_released = False
             return ok
 
     def _drain_queue(self) -> None:
@@ -2160,7 +2178,25 @@ class Dashboard:
         win.bind("<Return>", _ok)
         win.bind("<Escape>", _cancel)
         win.protocol("WM_DELETE_WINDOW", _cancel)
-        win.grab_set()
+        # modal-grabfix-v1: grab only once the dialog is mapped.
+        # Kali 2026-12-18: grab_set() before the window was
+        # viewable raised "grab failed: window not viewable",
+        # which aborted the monitor-rebuild alert and was logged
+        # as a rebuild failure. Retry from the event loop; a
+        # dialog that never maps stays usable without the grab
+        # instead of raising into the caller.
+        def _grab_when_viewable():
+            try:
+                if not win.winfo_exists():
+                    return
+                if win.winfo_viewable():
+                    win.grab_set()
+                else:
+                    win.after(50, _grab_when_viewable)
+            except tk.TclError:
+                pass
+        win.update_idletasks()
+        win.after(10, _grab_when_viewable)
         win.lift()
         # Re-assert -topmost once the window exists (some WMs only
         # honour the hint on map; harmless to set twice).
@@ -2187,23 +2223,44 @@ class Dashboard:
                                   minvalue=minvalue, maxvalue=maxvalue)
 
     # -- NIC actions (P0) -----------------------------------------------------
-    # nic-oneclick-v1: wlan1「启动」一键走完连接 + 重建监听口 +
-    # 刷新自检，不用再单独点「重建监听口」（2026-12-10 真机：
-    # 只点启动只跑 nmcli connect，wlan1mon 不存在、自检一直 ✗）。
+    # nic-oneclick-v1: 攻击卡「启动」一键重建监听口 + 刷新自检，
+    # 不用再单独点「重建监听口」。
+    # nic-no-saved-net-v1: 启动不再连接保存的网络。旧版先跑
+    # nmcli device connect 把射频定在保存网络的信道上（本机
+    # asus3000 CH11），换机器没保存网络就失败、保存网络不在
+    # 目标信道就定错信道。启动只建监听口，信道由选中目标
+    # 决定（_rebuild_monitor），链条换信道时断开关联释放射频。
+    def _auto_takeover_radio(self) -> None:
+        """nic-no-saved-net-v1: platform start takes the attack
+        card by default — disconnect saved network, managed-no,
+        build monitor. No manual 启动 click needed."""
+        if self.demo:
+            return
+        self.log(f"平台启动自动接管攻击卡 {self._attack_iface}，不用点启动。")
+        self._start_wlan1_oneclick(self._attack_iface)
+
     def _start_wlan1_oneclick(self, iface: str) -> None:
-        # Step 1: the existing connect step, exact commands and
-        # log format as the generic NIC start path below.
-        try:
-            cmds = nic.start_interface_commands(iface)
-            results = nic.run_commands(cmds)
-        except Exception as exc:  # noqa: BLE001
-            self.log(f"一键启动：网卡 {iface} 连接失败：{exc}，仍尝试重建监听口。")
-            results = []
-        for res in results:
-            self.log(f"网卡 {iface} start：{' '.join(res['cmd'])} → rc={res['rc']} {res['out'][:120]}")
-        if results and any(res.get("rc") != 0 for res in results):
-            self.log(f"一键启动：网卡 {iface} 连接未成功（见上 rc），仍尝试重建监听口。")
-        # Step 2: rebuild the monitor interface, unless it is
+        if self._scan_proc is not None or getattr(self, "_scan_starting", False):
+            self.log("一键启动被拒：实时扫描正在运行，先点「停止实时扫描」再启动网卡。")
+            self._alert("扫描正在运行", "先点「停止实时扫描」，再点网卡「启动」。")
+            return
+        self.log(f"一键启动：{iface} 只建监听口，不连接保存的网络。")
+        # nic-no-saved-net-v1: 系统开机可能已自动连上保存网络把
+        # 射频定在它的信道上（本机 asus3000 CH11，平台没连也
+        # 显示 CH11）。启动先断开攻击卡并交出 NM 管理释放射频：
+        # 只断开不 managed-no，NM 会自动重连保存网络再次定住。
+        # 监听口已就绪跳过重建时也一样。未关联时断开 rc 非 0
+        # 正常，日志明说、不拦重建；managed-no 成功才算接管。
+        for res in nic.run_commands(
+                [["nmcli", "device", "disconnect", iface]]
+                + nic.disconnect_commands(iface)
+                + [["nmcli", "dev", "set", iface, "managed", "no"]],
+                timeout=10):
+            self.log(f"一键启动：断开 {iface} 释放射频："
+                     f"{' '.join(res['cmd'])} → rc={res['rc']}")
+            if res['cmd'][-2:] == ["managed", "no"] and res.get("rc") == 0:
+                self._card_released = True
+        # Rebuild the monitor interface, unless it is
         # already ready or a live scan is using it — rebuilding
         # deletes the interface under a running airodump, and
         # re-adding a ready one is a non-problem that used to log
@@ -2223,7 +2280,7 @@ class Dashboard:
                 self._rebuild_monitor()
             except Exception as exc:  # noqa: BLE001
                 self.log(f"一键启动：重建监听口失败：{exc}")
-        # Step 3: refresh rows + self-check so ✗/✓ reflects the
+        # Refresh rows + self-check so ✗/✓ reflects the
         # result of this click (rebuild already refreshed; doing
         # it again is idempotent and covers the skip/failure
         # paths, where the self-check must stay ✗).
@@ -2239,7 +2296,8 @@ class Dashboard:
         if self.demo:
             self.log(f"演示模式：网卡操作 {iface} {action} 未执行（样例）。")
             return
-        if action == "start" and iface == "wlan1":
+        # nic-no-saved-net-v1: 攻击卡由自动选择决定，不写死 wlan1。
+        if action == "start" and iface == self._attack_iface:
             self._start_wlan1_oneclick(iface)
             return
         if action == "stop":
@@ -2253,12 +2311,14 @@ class Dashboard:
             if iface == self._monitor_iface:
                 ready, _ = nic.wlan1mon_ready(self._monitor_iface)
                 cmds = (nic.stop_interface_commands(iface) if ready
-                        else nic.start_interface_commands(iface))
+                        else nic.start_interface_commands(
+                            iface, parent=self._attack_iface))
             else:
                 rows = {r["name"]: r for r in nic.interface_status()}
                 state = rows.get(iface, {}).get("state", "")
                 cmds = (nic.stop_interface_commands(iface) if state == "UP"
-                        else nic.start_interface_commands(iface))
+                        else nic.start_interface_commands(
+                            iface, parent=self._attack_iface))
         elif action == "channel":
             # v0.4.11: any monitor-mode interface, not only wlan1mon.
             rows = {r["name"]: r for r in nic.interface_status()}
@@ -2269,7 +2329,7 @@ class Dashboard:
                                          minvalue=1, maxvalue=200)
             if ch is None:
                 return
-            ok, reason = nic.switch_channel(ch, self._monitor_iface, self._attack_iface)
+            ok, reason = nic.switch_channel(ch, iface, self._attack_iface)
             self.log(f"换信道 {iface} → {ch}：{'PASS' if ok else 'FAIL'}（{reason}）")
             self._refresh_nic()
             return
@@ -2283,8 +2343,8 @@ class Dashboard:
             # Say so plainly instead of leaving the cryptic rc behind.
             ready, reason = nic.wlan1mon_ready(self._monitor_iface)
             if not ready:
-                self.log(f"网卡 {iface} 启动未成功（界面无 sudo 权限）：请在终端跑 "
-                         "sudo ~/setup-wlan1mon-v2.sh 6，再点实时扫描。")
+                self.log(f"网卡 {iface} 启动未成功（{reason}）："
+                         "平台需以 root 运行，确认后重点「启动」。")
         self._refresh_nic()
         self._refresh_preflight()
 
@@ -2362,14 +2422,15 @@ class Dashboard:
             q.put(("log", f"射频复查失败：{reason}"))
             return False
         ch = int(channel) if str(channel).isdigit() else 6
-        other = 1 if ch != 1 else 6
-        nic.run_commands([
-            nic.privileged(["iw", "dev", self._monitor_iface,
-                            "set", "channel", str(other)]),
-            nic.privileged(["iw", "dev", self._monitor_iface,
-                            "set", "channel", str(ch)])], timeout=10)
+        # nic-no-saved-net-v1: 弹跳也经 switch_channel 释放关联，
+        # 不直接 iw set channel（关联定住时会失败/假成功）。
+        other = nic.bounce_channel(ch)
+        ok1, why1 = nic.switch_channel(other, self._monitor_iface,
+                                       self._attack_iface)
         ok, why = nic.switch_channel(ch, self._monitor_iface,
                                      self._attack_iface)
+        ok = ok and ok1
+        why = f"{why1}；{why}"
         q.put(("log", f"射频复查换信道 {ch}：{'PASS' if ok else 'FAIL'}（{why}）"))
         return ok
 
@@ -3341,13 +3402,11 @@ class Dashboard:
     def _rebuild_monitor(self) -> None:
         """Rebuild the monitor interface in-platform (v0.4.14, merged into v0.4.16).
 
-        This is the v2 setup script's job, done inside the platform
-        so the teacher's machine (which has no ~/setup-wlan1mon-v2.sh)
-        can scan too. The script is used when present; otherwise
-        start_interface_commands falls back to `iw dev <parent>
-        interface add <mon> type monitor` + up — no external file
-        needed. The rebuild locks the channel the scan will follow
-        (current_scan_channel), not always 6.
+        Done inside the platform with `iw dev <parent> interface
+        add <mon> type monitor` + up — no external script and no
+        saved-network connection (nic-no-saved-net-v1). The
+        rebuild channel comes from the selected target, else the
+        monitor interface's current channel, else default 6.
 
         Safety: refuse while a live scan is running — rebuilding
         deletes wlan1mon under a running airodump and orphans it
@@ -3366,8 +3425,15 @@ class Dashboard:
             self._alert("扫描正在运行",
                         "先点「停止实时扫描」，再重建监听口（重建会删掉正在被扫描用的监听口）。")
             return
-        ch, ch_reason = nic.current_scan_channel(self._monitor_iface,
-                                                 self._attack_iface)
+        # nic-no-saved-net-v1: 信道由选中目标决定，其次监听口
+        # 当前信道，最后默认 6；不再用攻击卡关联的保存网络信道。
+        sel = self._selected_ap() or {}
+        sel_ch = str(sel.get("channel") or "")
+        if sel_ch.isdigit() and 1 <= int(sel_ch) <= 200:
+            ch, ch_reason = int(sel_ch), f"选中目标 {sel.get('ssid','')} 信道 {sel_ch}"
+        else:
+            ch, ch_reason = nic.current_scan_channel(
+                self._monitor_iface, self._attack_iface)
         cmds = nic.start_interface_commands(
             self._monitor_iface, parent=self._attack_iface, channel=ch)
         for res in nic.run_commands(cmds):
@@ -3377,22 +3443,23 @@ class Dashboard:
             # attack-core-v1: rtw88 same-channel rebuild leaves TX
             # dead (kernel patch 2026-12-03); bounce to another
             # channel and back so the channel is reprogrammed.
-            other = 1 if ch != 1 else 6
-            bounce = nic.run_commands([
-                nic.privileged(["iw", "dev", self._monitor_iface,
-                                "set", "channel", str(other)]),
-                nic.privileged(["iw", "dev", self._monitor_iface,
-                                "set", "channel", str(ch)])])
-            bounce_ok = all(r.get("rc") == 0 for r in bounce)
+            other = nic.bounce_channel(ch)
+            # nic-no-saved-net-v1: 经 switch_channel 切信道，它会
+            # 断开攻击卡与保存网络的关联释放射频；直接 iw set
+            # channel 在关联定住信道时会失败或假成功。
+            ok1, why1 = nic.switch_channel(
+                other, self._monitor_iface, self._attack_iface)
+            ok2, why2 = nic.switch_channel(
+                ch, self._monitor_iface, self._attack_iface)
             self.log(f"监听口信道切 {ch}→{other}→{ch}："
-                     f"{'成功' if bounce_ok else '失败，见 rc'} "
-                     f"{[r.get('rc') for r in bounce]}")
+                     f"{'成功' if ok1 and ok2 else '失败'}"
+                     f"（{why1}；{why2}）")
             ready, reason = nic.wlan1mon_ready(self._monitor_iface)
         self.log(f"重建监听口（信道 {ch}，{ch_reason}）：{'就绪' if ready else '未就绪'}（{reason}）")
         if not ready:
             self._alert(f"{self._monitor_iface} 未就绪",
                         f"重建后 {self._monitor_iface} 仍未就绪（{reason}）。"
-                        f"终端可再跑一次：sudo ~/setup-wlan1mon-v2.sh {ch}")
+                        "平台需以 root 运行，确认网卡在位后重点「启动」。")
         self._refresh_nic()
         self._refresh_preflight()
 
