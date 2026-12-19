@@ -450,9 +450,9 @@ class Shell:
             else:
                 canvas.yview_scroll(-1 * int(event.delta / 120), "units")
 
-        canvas.bind_all("<MouseWheel>", _scroll)
-        canvas.bind_all("<Button-4>", _scroll)
-        canvas.bind_all("<Button-5>", _scroll)
+        canvas.bind_all("<MouseWheel>", _scroll, add="+")
+        canvas.bind_all("<Button-4>", _scroll, add="+")
+        canvas.bind_all("<Button-5>", _scroll, add="+")
         return inner
 
     # -- 仪表盘 --------------------------------------------------------------

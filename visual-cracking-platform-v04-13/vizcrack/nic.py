@@ -778,9 +778,14 @@ def start_interface_commands(iface: str, mode: str = "",
         if not is_virtual_iface(iface) and mode == "monitor":
             # Physical card in monitor mode: restore managed first.
             return restore_physical_commands(iface)
-        ready, _reason = wlan1mon_ready(iface)
-        if ready:
-            return [privileged(["ip", "link", "set", iface, "up"])]
+        # nic-fresh-monitor-v1 (Kali 2026-12-19): an existing
+        # monitor interface is ALWAYS deleted and recreated,
+        # even when it reports ready. Reusing the previous
+        # session's wlan1mon left the rtw88 radio stuck on CH1:
+        # set-channel rc=0, airodump header CH11, but only CH1
+        # APs heard and the CH11 target invisible; manual
+        # del + re-add restored full-channel hopping, and the
+        # next platform restart reusing it stuck on CH1 again.
         # nic-no-saved-net-v1: 不走外部 setup 脚本（它连接保存
         # 网络定信道），一律 iw interface add 建监听口。
         real_parent = parent
@@ -788,13 +793,15 @@ def start_interface_commands(iface: str, mode: str = "",
                 not _known_iface(parent):
             real_parent = iface[:-3]
         exists = os.path.exists(f"/sys/class/net/{iface}")
-        if exists and mode == "monitor":
-            # Right type, just down: bring it up, do not recreate.
-            return [privileged(["ip", "link", "set", iface, "up"])]
-        cmds = []
+        # nic-parent-down-v1 (Kali 2026-12-19, proven): the
+        # managed parent interface left UP (idle, unmanaged,
+        # not associated) pins the phy to CH1 — monitor
+        # set-channel returns rc=0 but the radio never moves,
+        # fixed-channel and hopping scans hear CH1 only.
+        # Parent down first: set channel 11 then hears the
+        # CH11 target at -49dBm. Hand-back brings it up again.
+        cmds = [privileged(["ip", "link", "set", real_parent, "down"])]
         if exists:
-            # Wrong type (managed/P2P-device/...): delete first,
-            # `interface add` would fail with the name taken.
             cmds.append(privileged(["iw", "dev", iface, "del"]))
         cmds += [privileged(["iw", "dev", real_parent, "interface",
                              "add", iface, "type", "monitor"]),

@@ -1986,6 +1986,10 @@ class Dashboard:
             if mode == "monitor" or self._card_released:
                 cmds.append(["nmcli", "dev", "set", attack,
                              "managed", "yes"])
+                # nic-parent-down-v1: takeover left the parent
+                # down so the monitor could change channel;
+                # hand-back brings it up for NetworkManager.
+                cmds.append(["ip", "link", "set", attack, "up"])
             for res in nic.run_commands(cmds, timeout=15):
                 if res.get("rc") != 0:
                     ok = False
@@ -2260,19 +2264,17 @@ class Dashboard:
                      f"{' '.join(res['cmd'])} → rc={res['rc']}")
             if res['cmd'][-2:] == ["managed", "no"] and res.get("rc") == 0:
                 self._card_released = True
-        # Rebuild the monitor interface, unless it is
-        # already ready or a live scan is using it — rebuilding
-        # deletes the interface under a running airodump, and
-        # re-adding a ready one is a non-problem that used to log
-        # a scary rc error. Both skips are logged, never silent.
-        ready, reason = nic.wlan1mon_ready(self._monitor_iface)
-        if ready:
-            self.log(f"一键启动：{self._monitor_iface} 已就绪（{reason}），不重建监听口。")
-        elif self._scan_proc is not None or getattr(self, "_scan_starting", False):
-            self.log(f"一键启动：实时扫描正在运行，不重建监听口"
-                     f"（{self._monitor_iface} 未就绪：{reason}），扫描保持不变。")
+        # nic-fresh-monitor-v1: always delete + recreate the
+        # monitor interface on takeover, even when it reports
+        # ready. Reusing the previous session's wlan1mon left
+        # the radio stuck on CH1 (Kali 2026-12-19, reproduced
+        # across a platform restart); a fresh interface hops
+        # all channels. A live scan is already refused above,
+        # so nothing is deleted under a running airodump.
+        if self._scan_proc is not None or getattr(self, "_scan_starting", False):
+            self.log("一键启动：实时扫描正在运行，不重建监听口，扫描保持不变。")
         else:
-            self.log(f"一键启动：接着重建监听口 {self._monitor_iface}。")
+            self.log(f"一键启动：删旧建新监听口 {self._monitor_iface}（不复用旧状态）。")
             try:
                 # nic-oneclick-v1: reuse the 重建监听口 handler
                 # itself — same commands, logging, alert and
@@ -2362,23 +2364,16 @@ class Dashboard:
                      f"{self._monitor_iface} 定信道，扫描跳频会抢卡）。")
             self._stop_scan_procs()
             self.log("实时扫描已停，网卡交给攻击任务（未触发 Kill Switch）。")
-        ready, reason = nic.wlan1mon_ready(self._monitor_iface)
-        if ready:
-            self.log(f"监听口 {self._monitor_iface} 就绪（{reason}）。")
+        # nic-fresh-monitor-v1: attack start also deletes +
+        # recreates the monitor interface; a reused one can
+        # report ready with the radio on the wrong channel.
+        # Scan is already stopped above, so the rebuild
+        # handler's scan-running refusal cannot trigger here;
+        # a refusal or failed rebuild aborts the attack.
+        if self._rebuild_monitor():
+            self.log(f"监听口 {self._monitor_iface} 已删旧建新就绪。")
             return True
-        self.log(f"监听口 {self._monitor_iface} 未就绪（{reason}），"
-                 "攻击开始前自动重建。")
-        # attack-radio-prep-v1: reuse the 重建监听口 handler —
-        # same commands, logging, alert and refresh as the button.
-        # Scan is already stopped above, so its scan-running
-        # refusal cannot trigger here.
-        self._rebuild_monitor()
-        ready, reason = nic.wlan1mon_ready(self._monitor_iface)
-        if ready:
-            self.log(f"监听口 {self._monitor_iface} 已重建就绪（{reason}）。")
-            return True
-        self.log(f"攻击未启动：重建后 {self._monitor_iface} 仍未就绪"
-                 f"（{reason}），不盲跑。")
+        self.log("攻击未启动：监听口重建未成功，不用旧状态盲跑。")
         return False
 
     def _release_card_from_nm(self, q=None, cancel=None) -> bool:
@@ -2404,13 +2399,13 @@ class Dashboard:
         return ok
 
     def _ensure_radio_worker(self, q, channel) -> bool:
-        """platform-complete-v1: step-to-step radio verification
-        from a worker (no Tk): monitor ready, else rebuild with
-        correct parent + bounce + channel switch."""
-        ready, reason = nic.wlan1mon_ready(self._monitor_iface)
-        if ready:
-            return True
-        q.put(("log", f"射频复查：监听口未就绪（{reason}），重建中…"))
+        """Step-to-step radio verification from a worker
+        (no Tk): delete + recreate the monitor interface,
+        then set the target channel."""
+        # nic-fresh-monitor-v1: never trust a reused monitor
+        # interface before an attack either — it can report
+        # ready with the radio stuck on the wrong channel.
+        q.put(("log", "射频复查：删旧建新监听口…"))
         cmds = nic.start_interface_commands(
             self._monitor_iface, parent=self._attack_iface,
             channel=int(channel) if str(channel).isdigit() else 6)
@@ -2422,15 +2417,11 @@ class Dashboard:
             q.put(("log", f"射频复查失败：{reason}"))
             return False
         ch = int(channel) if str(channel).isdigit() else 6
-        # nic-no-saved-net-v1: 弹跳也经 switch_channel 释放关联，
-        # 不直接 iw set channel（关联定住时会失败/假成功）。
-        other = nic.bounce_channel(ch)
-        ok1, why1 = nic.switch_channel(other, self._monitor_iface,
-                                       self._attack_iface)
+        # nic-fresh-monitor-v1: no bounce (its switch_channel
+        # success check is a false positive on this driver);
+        # fresh interface + one direct set to the target.
         ok, why = nic.switch_channel(ch, self._monitor_iface,
                                      self._attack_iface)
-        ok = ok and ok1
-        why = f"{why1}；{why}"
         q.put(("log", f"射频复查换信道 {ch}：{'PASS' if ok else 'FAIL'}（{why}）"))
         return ok
 
@@ -3399,7 +3390,7 @@ class Dashboard:
         self._deauth_targets(None)
 
     # -- live scan (P0) ---------------------------------------------------------
-    def _rebuild_monitor(self) -> None:
+    def _rebuild_monitor(self) -> bool:
         """Rebuild the monitor interface in-platform (v0.4.14, merged into v0.4.16).
 
         Done inside the platform with `iw dev <parent> interface
@@ -3415,16 +3406,16 @@ class Dashboard:
         """
         if self.demo:
             self.log("演示模式：重建监听口未执行（样例）。")
-            return
+            return False
         if self.parallel.active_count() > 0:
             self.log("重建监听口被拒：射频任务正在运行。")
             self._alert("射频占用", "已有射频任务在运行，先一键停止。")
-            return
+            return False
         if self._scan_proc is not None:
             self.log("重建监听口被拒：实时扫描正在运行，先点「停止实时扫描」，再重建。")
             self._alert("扫描正在运行",
                         "先点「停止实时扫描」，再重建监听口（重建会删掉正在被扫描用的监听口）。")
-            return
+            return False
         # nic-no-saved-net-v1: 信道由选中目标决定，其次监听口
         # 当前信道，最后默认 6；不再用攻击卡关联的保存网络信道。
         sel = self._selected_ap() or {}
@@ -3440,20 +3431,21 @@ class Dashboard:
             self.log(f"重建监听口：{' '.join(res['cmd'])} → rc={res['rc']} {res['out'][:120]}")
         ready, reason = nic.wlan1mon_ready(self._monitor_iface)
         if ready:
-            # attack-core-v1: rtw88 same-channel rebuild leaves TX
-            # dead (kernel patch 2026-12-03); bounce to another
-            # channel and back so the channel is reprogrammed.
-            other = nic.bounce_channel(ch)
-            # nic-no-saved-net-v1: 经 switch_channel 切信道，它会
-            # 断开攻击卡与保存网络的关联释放射频；直接 iw set
-            # channel 在关联定住信道时会失败或假成功。
-            ok1, why1 = nic.switch_channel(
-                other, self._monitor_iface, self._attack_iface)
-            ok2, why2 = nic.switch_channel(
+            # nic-fresh-monitor-v1: no channel bounce. The old
+            # ch→1→ch bounce relied on switch_channel, whose
+            # unassociated+rc=0 check is a false success on this
+            # driver (radio stayed on CH1, Kali 2026-12-19).
+            # A fresh interface plus one direct set-channel is
+            # the verified sequence (manual del+add+set 11
+            # restored hopping, Kali 2026-12-19); recreate
+            # alone with no set left the radio stuck on CH1
+            # under the hopping scan, reproduced in-platform.
+            # Always set once: selected target channel, else
+            # current/default channel.
+            ok, why = nic.switch_channel(
                 ch, self._monitor_iface, self._attack_iface)
-            self.log(f"监听口信道切 {ch}→{other}→{ch}："
-                     f"{'成功' if ok1 and ok2 else '失败'}"
-                     f"（{why1}；{why2}）")
+            self.log(f"监听口信道设为 {ch}："
+                     f"{'成功' if ok else '失败'}（{why}）")
             ready, reason = nic.wlan1mon_ready(self._monitor_iface)
         self.log(f"重建监听口（信道 {ch}，{ch_reason}）：{'就绪' if ready else '未就绪'}（{reason}）")
         if not ready:
@@ -3462,6 +3454,25 @@ class Dashboard:
                         "平台需以 root 运行，确认网卡在位后重点「启动」。")
         self._refresh_nic()
         self._refresh_preflight()
+        return ready
+
+    def _clear_scan_results(self) -> None:
+        """scan-clear-v1: empty AP/device lists and the chart.
+
+        Called when a new live scan actually starts, so the list
+        only ever shows the current round. Selection goes with
+        the rows; the scan timestamp resets so freshness checks
+        cannot treat cleared data as current.
+        """
+        cleared = len(getattr(self, "aps", None) or [])
+        self.aps, self.stations = [], []
+        self._ap_display_order = []
+        self._aps_updated_at = None
+        self._refresh_ap_list()
+        self._show_devices("")
+        self._draw_charts()
+        if cleared:
+            self.log(f"重新扫描：已清理上一轮 AP 列表（{cleared} 个）。")
 
     def _start_live_scan(self) -> None:
         if self._radio_busy_refuse("实时扫描"):
@@ -3474,28 +3485,24 @@ class Dashboard:
         if self.demo:
             self.log("演示模式：实时扫描用样例数据，不启动 airodump。")
             return
-        ready, reason = nic.wlan1mon_ready(self._monitor_iface)
-        if not ready:
-            # v0.4.14: offer the in-platform rebuild here instead of
-            # only telling the user to go fix it elsewhere — when
-            # wlan1mon is missing there is no wlan1mon row in the NIC
-            # panel to click, so "先去网卡面板启动" was a dead end
-            # (Kali 2026-11-25 19:25: wlan1mon missing, scan refused).
-            self.log(f"实时扫描未启动：{self._monitor_iface} 未就绪（{reason}）。")
-            if not self._confirm(
-                    f"{self._monitor_iface} 未就绪",
-                    f"{self._monitor_iface} 未就绪（{reason}）。\n\n"
-                    "现在重建监听口吗？（平台内重建，不用去终端跑脚本）"):
-                self.log("用户取消重建监听口，实时扫描未启动。")
-                return
-            self._rebuild_monitor()
-            ready, reason = nic.wlan1mon_ready(self._monitor_iface)
-            if not ready:
-                self.log(f"实时扫描未启动：重建后 {self._monitor_iface} 仍未就绪（{reason}）。")
-                return
         if self._scan_proc is not None or self._scan_starting:
             self.log("实时扫描已在运行。")
             return
+        # nic-fresh-monitor-v1: every scan round starts from a
+        # freshly recreated monitor interface. A reused one can
+        # report ready while the radio is stuck on CH1 and the
+        # hopping scan hears nothing else (Kali 2026-12-19).
+        # No confirmation prompt: rebuilding is the default,
+        # the human only selects the target and approves.
+        if not self._rebuild_monitor():
+            self.log("实时扫描未启动：监听口重建未成功，不用旧状态盲扫。")
+            return
+        # scan-clear-v1: a fresh scan starts from an empty list —
+        # stale APs from the previous scan (old channel/signal,
+        # APs no longer present) must not mix into the new round.
+        # Only here, after every gate passed and no scan is
+        # running: a refused or duplicate start keeps the list.
+        self._clear_scan_results()
         self._scan_starting = True
         self._scan_stop.clear()
         self._scan_generation += 1
